@@ -55,6 +55,59 @@ export async function commitMatchTests({ check, group }) {
   } finally { cleanupSandbox(dir, { label: 'mem117' }); }
 }
 
+// MEM-124 — A MATCH THAT RESTS ONLY ON A FILE MOST COMMITS CHANGE IS LABELLED WEAK, NEVER DROPPED.
+// Throwaway repo: 10 back-dated commits, 5 of them changing server.js (share 0.5 > the 0.2 cut). Today a commit changing
+// only server.js must be 'touches-common-files' (with commonFiles), one changing server.js AND a rare named file stays
+// 'touches-discussed-files'. Controls: the cut switched off gives the old two-way label; judged BEFORE the history
+// existed (no look-ahead) nothing is common.
+export async function commitCommonFileTests({ check, group }) {
+  group('MEM-124 — matches resting only on common files are labelled touches-common-files (a label, not a filter)');
+  const dir = mkdtempSync(join(tmpdir(), 'mem124-'));
+  try {
+    const repo = join(dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const env0 = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+    const git = (env, ...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8', env: { ...env0, ...env } });
+    git({}, 'init', '-q');
+    for (let i = 0; i < 10; i++) {
+      const when = `2026-01-${String(10 + i).padStart(2, '0')}T12:00:00Z`;
+      if (i % 2 === 0) writeFileSync(join(repo, 'server.js'), 'v' + i + '\n');
+      writeFileSync(join(repo, 'f' + i + '.js'), 'x\n');
+      git({}, 'add', '.'); git({ GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when }, 'commit', '-q', '-m', 'c' + i);
+    }
+    writeFileSync(join(repo, 'server.js'), 'today\n'); git({}, 'add', '.'); git({}, 'commit', '-q', '-m', 'only server');
+    const shaX = git({}, 'rev-parse', '--short', 'HEAD').stdout.trim();
+    writeFileSync(join(repo, 'server.js'), 'today2\n'); writeFileSync(join(repo, 'bom-lookup.js'), 'y\n');
+    git({}, 'add', '.'); git({}, 'commit', '-q', '-m', 'server + bom');
+    const shaY = git({}, 'rev-parse', '--short', 'HEAD').stdout.trim();
+
+    const src = `const G = await import(${JSON.stringify(pathToFileURL(join(ROOT, 'lib', 'git-join.js')).href)});
+      const c = [{ sha: ${JSON.stringify(shaX)}, repo: 'repo' }, { sha: ${JSON.stringify(shaY)}, repo: 'repo' }];
+      const text = ['We changed server.js and bom-lookup.js for the part regex.'];
+      const now = await G.matchCommitsToText(c, text, { before: new Date().toISOString() });
+      const early = await G.matchCommitsToText(c, text, { before: '2025-12-01T00:00:00Z' });
+      process.stdout.write('@@' + JSON.stringify({ now, early }) + '@@');`;
+    const runIt = (extra) => {
+      const r0 = spawnSync(process.execPath, ['--input-type=module', '-e', src], { encoding: 'utf8', env: { ...process.env, MEMORY_GIT_REPOS: repo, ...extra }, timeout: 60000 });
+      const m = /@@([\s\S]*)@@/.exec(r0.stdout || '');
+      return m ? JSON.parse(m[1]) : { error: (r0.stderr || '').slice(-300) };
+    };
+    const on = runIt({ MEMORY_COMMIT_COMMON_SHARE: '' });
+    const off = runIt({ MEMORY_COMMIT_COMMON_SHARE: 'off' });
+    const [x, y] = (on.now && on.now.commits) || [];
+    check("a commit whose only discussed file is one most commits change is 'touches-common-files', naming it in commonFiles",
+      x && x.match === 'touches-common-files' && JSON.stringify(x.commonFiles) === '["server.js"]' && JSON.stringify(x.discussedFiles) === '["server.js"]', JSON.stringify(x));
+    check("a commit that also changed a RARE discussed file stays 'touches-discussed-files' (common files listed, still strong)",
+      y && y.match === 'touches-discussed-files' && JSON.stringify(y.commonFiles) === '["server.js"]' && y.discussedFiles.includes('bom-lookup.js'), JSON.stringify(y));
+    check('the summary: 1 strong, 1 common-only — and BOTH commits are still returned (a label, never a filter)',
+      on.now && on.now.matched === 1 && on.now.matchedCommonOnly === 1 && on.now.commits.length === 2, JSON.stringify(on.now && { matched: on.now.matched, weak: on.now.matchedCommonOnly }));
+    check('[control] MEMORY_COMMIT_COMMON_SHARE=off restores the old label: both touches-discussed-files, 2 matched, no commonFiles',
+      off.now && off.now.matched === 2 && off.now.matchedCommonOnly === 0 && off.now.commits.every((k) => k.match === 'touches-discussed-files' && !k.commonFiles), JSON.stringify(off.now && off.now.commits));
+    check('[control] judged BEFORE the history existed, nothing is common (only commits before the stretch count — no look-ahead)',
+      on.early && on.early.matched === 2 && on.early.matchedCommonOnly === 0, JSON.stringify(on.early && on.early.commits.map((k) => k.match)));
+  } finally { cleanupSandbox(dir, { label: 'mem124' }); }
+}
+
 // MEM-118 — THE COMMITS A SESSION RAN ITSELF, from its own tool calls, decided from git's OUTPUT. Measured on a real
 // 460 MB session: 784 commit runs, 732 of them `git commit -q` (prints nothing on success) — so three states, never two.
 export async function commitMarkerTests({ check, group }) {

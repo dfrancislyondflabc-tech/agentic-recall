@@ -1592,8 +1592,9 @@ group('the store is truth — a file the index has not read yet is served, and t
 // MEM-117 — COMMITS DURING A CONVERSATION WINDOW, MATCHED BY FILE. `thread` listed what landed by time alone; each commit
 // now carries its changed files and whether the window names one. Budget: ~3 s.
 {
-  const { commitMatchTests, commitMarkerTests } = await import('./commit-match.mjs');
+  const { commitMatchTests, commitMarkerTests, commitCommonFileTests } = await import('./commit-match.mjs');
   await commitMatchTests({ check, group });
+  await commitCommonFileTests({ check, group });   // MEM-124 — a match resting only on common files is labelled weak
   await commitMarkerTests({ check, group });   // MEM-118 — commits from the session's own tool calls
 }
 
