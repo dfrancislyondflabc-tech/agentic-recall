@@ -1610,6 +1610,14 @@ group('the store is truth — a file the index has not read yet is served, and t
 }
 
 // =============================================================================================
+// MEM-126 — A SEARCH NEVER WAITS ON MEMORY PRESSURE for an inline rebuild: answered stale at once, the rebuild goes on,
+// a later search is current; control with the fix off waits. Child processes on a sandbox corpus. Budget: ~20 s.
+{
+  const { pressureYieldTests } = await import('./pressure-yield.mjs');
+  await pressureYieldTests({ check, group });
+}
+
+// =============================================================================================
 // MEM-120 — THE RULES LANE. Memories that declare `appliesTo` come back under `rules` when the query or `touching`
 // paths fall in their area — outside the ranking. Budget: ~10 s.
 {
