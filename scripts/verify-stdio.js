@@ -12,6 +12,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+// MEM-125: the suite's many sandbox servers must not each start a shared search process (each would linger 10 min).
+// The shared-search test turns it back on for itself.
+if (process.env.MEMORY_SHARED_SEARCH === undefined) process.env.MEMORY_SHARED_SEARCH = '0';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 

@@ -24,6 +24,9 @@ import { spawn } from 'node:child_process';
 import { spawnOptsForKill } from './kill-tree.mjs';
 import { cleanupSandbox, stopChild } from './sandbox-cleanup.mjs';
 import { writeZipSync } from '../../lib/zip.js';
+// MEM-125: the suite's many sandbox servers must not each start a shared search process (each would linger 10 min).
+// The shared-search test turns it back on for itself.
+if (process.env.MEMORY_SHARED_SEARCH === undefined) process.env.MEMORY_SHARED_SEARCH = '0';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = dirname(dirname(HERE));
@@ -1596,6 +1599,14 @@ group('the store is truth — a file the index has not read yet is served, and t
   await commitMatchTests({ check, group });
   await commitCommonFileTests({ check, group });   // MEM-124 — a match resting only on common files is labelled weak
   await commitMarkerTests({ check, group });   // MEM-118 — commits from the session's own tool calls
+}
+
+// =============================================================================================
+// MEM-125 — ONE SHARED SEARCH PROCESS FOR EVERY WINDOW: same answers, one index copy, the window's identity kept in
+// the log, fallback when it cannot be used, exits when idle. Real servers over stdio in a sandbox. Budget: ~25 s.
+{
+  const { sharedSearchTests } = await import('./shared-search.mjs');
+  await sharedSearchTests({ check, group });
 }
 
 // =============================================================================================

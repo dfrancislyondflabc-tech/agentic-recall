@@ -37,6 +37,7 @@ import { keyFactsPathFor } from '../lib/key-facts.js';
 import { serverVersionString, SERVER_STARTED_AT } from '../lib/version.js';
 import { log, warn } from '../lib/logger.js';
 import { CODE_ROOT } from '../lib/state-root.js';
+import { FORWARDED_ACTIONS, sharedSearchEnabled, callShared, isTransportError, notifySharedInvalidate } from '../lib/shared-search.js';   // MEM-125
 
 const REFUSAL = (name, why) => ({
   refused: true,
@@ -1469,6 +1470,24 @@ function assertKnownArgs(args) {
 
 // ---------- registration ----------
 
+// MEM-125 — THE READ ACTIONS, callable from the MCP handler here AND from the shared search process
+// (scripts/search-daemon.mjs), so both run exactly the same code.
+export async function runReadAction(args) {
+  switch (args.action) {
+    case 'search':    return await doSearch(args);
+    case 'latest':    return await doLatest(args);
+    case 'sessions':  return await doSessions(args);
+    case 'thread':    return await thread(args.name, { forward: args.forward, back: args.back,
+                        after: args.after, before: args.before,
+                        scope: validateScope(args.scope, { single: true }) || 'staging' });
+    case 'verify':    return await doVerify(args);
+    case 'get':       return doGet(args);
+    case 'neighbors': return await doNeighbors(args);
+    case 'probe_status': return await doProbeStatus(args);
+    default:          throw new Error(`unknown action '${args.action}'`);
+  }
+}
+
 export function registerMemoryTools(server) {
   // THE CLIENT THE HANDSHAKE NAMED — e.g. "claude-ai@0.1.0" or "claude-code@1.x". Read lazily (the
   // handshake completes after registration) and fully optional-chained: the suite and eval:state
@@ -1608,7 +1627,7 @@ export function registerMemoryTools(server) {
       // in `finally` is what stops a served request from turning the rest of the process `live`.
       const queryId = randomUUID().slice(0, 8);
       const client = clientInfo();
-      beginMcpRequest({
+      const reqCtx = beginMcpRequest({
         // 🟥 THE MARK lib/safe-write.js READS. Set by the `memory` registration, absent on
         // `memory_write`. This is the line that makes readOnlyHint:true structural rather than
         // aspirational: a write reached from the read tool is refused, whatever asked for it.
@@ -1626,24 +1645,29 @@ export function registerMemoryTools(server) {
         // that writes, is refused by name. See WRITE_ACTIONS above for why only writes.
         assertKnownArgs(args);
         let result;
-        switch (args.action) {
-          case 'search':    result = await doSearch(args); break;
-          case 'latest':    result = await doLatest(args); break;
-          case 'sessions': result = await doSessions(args); break;
-          case 'thread':    result = await thread(args.name, { forward: args.forward, back: args.back,
-                              after: args.after, before: args.before,
-                              scope: validateScope(args.scope, { single: true }) || 'staging' }); break;
-          case 'verify':    result = await doVerify(args); break;
-          case 'import':    result = doImport(args); break;
-          case 'capture':   result = doCapture(args); break;
-          case 'get':       result = doGet(args); break;
-          case 'neighbors': result = await doNeighbors(args); break;
-          case 'index':     result = args.wait ? await doIndexBlocking(args) : doIndex(args); break;
-          case 'index_status': result = doIndexStatus(args); break;
-          case 'probe_status': result = await doProbeStatus(args); break;
-          case 'demote':    result = doTier(args, 'archive'); break;
-          case 'promote':   result = doTier(args, null); break;
-          default:          throw new Error(`unknown action '${args.action}'`);
+        if (readOnlyTool && FORWARDED_ACTIONS.has(args.action) && sharedSearchEnabled()) {
+          // MEM-125: one search process for every window (lib/shared-search.js). Same code, same index, same config;
+          // if it cannot be used, this window runs the action itself exactly as before.
+          try { result = await callShared(args, reqCtx); }
+          catch (e) {
+            if (!isTransportError(e)) throw new Error(e.message);
+            warn(`memory(${args.action}): shared search process unavailable (${e.message}) — running it in this window`);
+            result = await runReadAction(args);
+          }
+        } else if (FORWARDED_ACTIONS.has(args.action)) {
+          result = await runReadAction(args);
+        } else {
+          switch (args.action) {
+            case 'import':    result = doImport(args); break;
+            case 'capture':   result = doCapture(args); break;
+            case 'index':     result = args.wait ? await doIndexBlocking(args) : doIndex(args); break;
+            case 'index_status': result = doIndexStatus(args); break;
+            case 'demote':    result = doTier(args, 'archive'); break;
+            case 'promote':   result = doTier(args, null); break;
+            default:          throw new Error(`unknown action '${args.action}'`);
+          }
+          // MEM-125: a write here must not leave a RUNNING shared search process answering from its old cache.
+          if (!readOnlyTool && sharedSearchEnabled()) await notifySharedInvalidate();
         }
         const ms = Date.now() - t0;
         log(`memory(${args.action}) ok in ${ms} ms`);
