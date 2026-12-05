@@ -5,8 +5,8 @@ node_modules/
 .memory-index.json
 *.memory-index.json
 
-# The downloaded embedding model (~35 MB).
-.model-cache/
+# The downloaded embedding model (~35 MB). No trailing slash: a symlink to a shared cache is ignored too.
+/.model-cache
 
 # scratch
 *.log
@@ -20,8 +20,8 @@ node_modules/
 
 # The server's OWN memory store (lib/config.js ownStoreDir). Auto-ingested
 # material lives here; like the index it mirrors private content and must never
-# reach a remote.
-store/
+# reach a remote. No trailing slash: ignored even before the folder exists (a fresh clone) or as a symlink.
+/store
 .staging-index.json
 *.staging-index.json
 

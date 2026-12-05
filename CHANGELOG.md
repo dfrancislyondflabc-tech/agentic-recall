@@ -12,6 +12,35 @@ be checkable.
 
 ## [Unreleased]
 
+## [2.3.0] — 2026-12-05
+
+### Fixed — capture no longer rewrites itself every 5 minutes (MEM-127, affects 2.2.0 and 2.2.1)
+- **Session-commit metadata no longer piles up.** 2.2.0 added `sessionCommits`, `commitAttemptsFailed` and
+  `commitRunsUnconfirmed` to captured exchanges but did not mark them as the extractor's own, so every rewrite carried
+  the old lines across AND wrote new ones. Measured on the author's store: 116 files, 14,966 duplicate lines (474 in
+  one file); every 5-minute walk then rewrote 376 exchanges of one session and rebuilt the whole staging index (63 MB
+  index + a new 222 MB vector file each time, ~800 MB capture processes, ~3-6 GB/hour of SSD writes). The next capture
+  of a damaged file rewrites it with one copy of each field; nothing to do by hand.
+
+### Changed — one search process for every window (MEM-125, MEM-126)
+- **The read actions of `memory` run in ONE shared background process** (`scripts/search-daemon.mjs`) that holds one
+  copy of the indexes, answers one request at a time and exits after 10 idle minutes, so its memory goes back to the
+  system. Keyed by the code, node and every `MEMORY_*`/`EMBED_*` setting, so a window with another configuration gets
+  its own. Writes stay in the window, which tells the search process to drop its caches. If it cannot be started or
+  reached, the window searches by itself as before. `MEMORY_SHARED_SEARCH=0` turns it off. Each request uses a fresh
+  connection: a kept-alive socket was reset after a 6.6 s index load and the window fell back to a second index copy.
+- **A search never waits on memory pressure.** A search over a stale index rebuilds it inline first, and that rebuild
+  pauses under macOS memory pressure: real searches were held 4.2, 10.1 and 11.5 minutes. Now, while pressure is not
+  normal, the search is answered from the index as it is, stamped stale with the reason, and the rebuild continues in
+  the background (an absent index still waits). `MEMORY_INLINE_REINDEX_PRESSURE_YIELD=0` restores the old wait.
+- **The embedding helper client uses a fresh connection per request.** A kept-alive socket reset after a long
+  synchronous load made the helper look dead, and a second helper was started.
+
+### Changed — commit matches (MEM-124)
+- **A commit match resting only on files most commits change is labelled `touches-common-files`** (a label, never a
+  filter). Common = changed by more than 20% of the 200 commits before the stretch (git only). On a held-out half the
+  real share of strong matches rose from ~64% to ~76%. `MEMORY_COMMIT_COMMON_SHARE=off` restores the old label.
+
 ### Changed — capture costs what changed (MEM-128)
 - **A capture of one new exchange no longer rebuilds the whole staging index in memory or on disk.** Measured on a
   copy of the author's store (9,526 files, 56,785 vectors × 1024): peak RSS of a one-exchange capture 1,797 MB →
@@ -26,6 +55,9 @@ be checkable.
   same lock as auto-ingest (`store/.auto-ingest.lock`, unchanged name). A job that finds it busy queues a rerun
   (`store/.capture-rerun.jsonl`) instead of exiting; the holder runs every queued pass before it lets go. The children
   of a walk leave the index to the walk: N sessions per walk = one build.
+  A timed walk that finds ANOTHER WALK running leaves without queuing one (the running walk covers the store, the next
+  tick catches anything later): with a queued walk, two servers whose ticks collided started a second walk 0.1 s
+  after the first.
 - **Nightly full check.** Once a night (02:00–05:00 local) and after an embedding-model change, the walker compares every
   store file (content hash) with the index, re-indexes anything missing/changed/deleted, and records how many items the
   quick stat-only passes missed in `store/.full-check.jsonl`. `node scripts/full-check.mjs --summary` prints one line.
