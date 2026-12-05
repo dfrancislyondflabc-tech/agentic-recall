@@ -711,6 +711,23 @@ and no judgment:
 and related work can land days later. It narrows *"did this ever happen"* to *"here is what
 happened at that moment"*.
 
+**How strong each match is.** Every commit in the window carries a `match` label saying whether it
+touched files the conversation itself names:
+
+| `match` | meaning |
+|---|---|
+| `touches-discussed-files` | it changed a file named in that stretch of conversation (with `discussedFiles`) |
+| `touches-common-files` | it did, but **only** files that most commits change anyway (with `commonFiles`): weak evidence |
+| `other-files` | it changed only files the conversation never named |
+| `no-files-named-here` | the conversation named no files, so there is nothing to compare |
+| `unknown` | git could not be read |
+
+A file is *common* when more than 20% of the 200 commits before the stretch began changed it
+(git history only, one `git log` per repo per day). On the author's corpus, measured on a held-out
+half, a strong match was real about 64% of the time before this label and about 76% after it.
+It is a **label, never a filter**: every commit is still returned. `MEMORY_COMMIT_COMMON_SHARE` sets
+the cut (`0.2`); `off` restores the old two labels.
+
 ### Measuring it
 
 ```
@@ -942,6 +959,13 @@ The repair is refused, by design, when it would not be cheap:
 
 One rebuild at a time per index file (a burst of queries does not start a burst
 of writers over the same 16 MB), and a failure never fails the search.
+
+**A search never waits on memory pressure** (macOS). An inline rebuild embeds text, and embedding
+pauses while macOS reports memory pressure — up to 10 minutes. Real searches on the author's Mac
+were held 4.2, 10.1 and 11.5 minutes. Now, while pressure is not normal, the search is answered at once
+from the index as it is, stamped stale with memory pressure named as the reason, and the rebuild
+carries on in the background, so a later search is current. An index that does not exist yet still
+waits (there is nothing to answer from). `MEMORY_INLINE_REINDEX_PRESSURE_YIELD=0` restores the wait.
 
 **Staging** is checked and stamped the same way — the mtime comparison is just as
 cheap there — but it is **not** repaired inline: its rebuild writes 130 MB in
@@ -1575,6 +1599,31 @@ How it behaves:
 Overrides: `AGENTIC_RECALL_NODE` (which `node`), `AGENTIC_RECALL_NC` (which `nc`),
 `AGENTIC_RECALL_SOCKET_DIR` (the socket folder; it must be yours and private).
 
+### One search process for every window — on by default, with or without the connector
+
+Each window's server is small until it searches. Then it holds its own copy of the indexes (about
+1–1.5 GB on a large store), and four windows that searched within ten minutes held four copies. Since
+2.3.0 the **read** actions of `memory` (`search`, `latest`, `sessions`, `thread`, `verify`, `get`,
+`neighbors`, `probe_status`) are sent to **one** background process (`scripts/search-daemon.mjs`):
+
+- **One copy of the indexes**, one request at a time, and it **exits after 10 idle minutes**
+  (`MEMORY_SHARED_SEARCH_IDLE_MIN`), so its memory goes back to the machine.
+- **Same answers.** It is keyed by the code, the `node` binary and every `MEMORY_*` / `EMBED_*` setting
+  (the same rule as the shared server above). A window with a different configuration or a different
+  copy of the code gets its own process, never someone else's.
+- **Writes stay in the window.** `memory_write` runs in the window's own server, which then tells a running
+  search process to drop its caches.
+- **Never worse than before.** If the process cannot be started or reached, or dies mid-request, the window
+  runs the action itself as it always did. An error raised by the action itself (a bad argument) is
+  returned, not retried.
+- **Files**: `<state>/.shared-search/` (`daemon-<key>.json`, 0600, while it runs; `daemon.log`);
+  `MEMORY_SHARED_SEARCH_DIR` moves them.
+- **Off**: `MEMORY_SHARED_SEARCH=0`. Each window then searches by itself, as before 2.3.0.
+
+After an upgrade, windows started before it still run the old code. A search process such a window
+starts finds the code on disk changed and exits, so that window searches by itself until it restarts.
+Its answers are unaffected; it only costs that window its own index copy.
+
 ### 🟥 Capture needs Claude Code's transcripts — retrieval does not
 
 **Retrieval works everywhere.** Point `MEMORY_DIR` at any folder of markdown and search, absence
@@ -1858,6 +1907,13 @@ Nothing here is a hard limit; they are the numbers, so you can decide.
 | `MEMORY_CAPTURE_RERUN` | `<store>/.capture-rerun.jsonl` — the queue a capture job writes when another one holds the capture lock; the holder runs it before letting go |
 | `MEMORY_FULL_CHECK` | `1` — the nightly full store-vs-index check (`0` turns it off). `MEMORY_FULL_CHECK_HOURS` (`2-5`, local) is its window; it also runs at once after an embedding-model change. Log: `<store>/.full-check.jsonl` (`MEMORY_FULL_CHECK_LOG`); one-line summary: `node scripts/full-check.mjs --summary` |
 | `MEMORY_SHARED_SERVER_IDLE_MIN` | `10` — the shared server (`agentic-recall-connect`) exits after this many minutes with no session attached |
+| `MEMORY_SHARED_SEARCH` | on by default — the read actions run in one shared search process (see *One search process for every window*). `0` makes each window search by itself again |
+| `MEMORY_SHARED_SEARCH_IDLE_MIN` | `10` — the shared search process exits after this many minutes without a request |
+| `MEMORY_SHARED_SEARCH_DIR` | `<state>/.shared-search` — the search process's info file (0600) and `daemon.log` |
+| `MEMORY_SHARED_SEARCH_CALL_TIMEOUT_MS` | `600000` — how long a window waits for one forwarded request before it runs the action itself |
+| `MEMORY_INLINE_REINDEX_PRESSURE_YIELD` | on by default (macOS) — while memory pressure is not normal, a search over a stale index is answered at once, stamped stale, and the rebuild continues in the background. `0` makes the search wait for the rebuild again |
+| `MEMORY_INLINE_REINDEX_PRESSURE_POLL_MS` | `2000` — how often memory pressure is checked while an inline rebuild runs |
+| `MEMORY_COMMIT_COMMON_SHARE` | `0.2` — a file changed by more than this share of the 200 commits before a stretch is *common*; a commit match resting only on common files is labelled `touches-common-files`. `off` restores the old labels |
 
 ### Section documents (`MEMORY_SECTION_DOCS`) — on by default
 

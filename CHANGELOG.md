@@ -12,6 +12,12 @@ be checkable.
 
 ## [Unreleased]
 
+### Documentation
+- **The README now covers what 2.3.0 added but did not document:** the shared search process (*One search process
+  for every window*: what runs there, when it exits, the fallback, its files) and its settings (`MEMORY_SHARED_SEARCH`,
+  `_IDLE_MIN`, `_DIR`, `_CALL_TIMEOUT_MS`); the memory-pressure yield (`MEMORY_INLINE_REINDEX_PRESSURE_YIELD`, `_POLL_MS`);
+  and the commit `match` labels, including `touches-common-files` (`MEMORY_COMMIT_COMMON_SHARE`).
+
 ## [2.3.0] — 2026-12-05
 
 ### Fixed — capture no longer rewrites itself every 5 minutes (MEM-127, affects 2.2.0 and 2.2.1)
