@@ -406,3 +406,37 @@ export async function fullCheckTests({ check, group }) {
     cleanupSandbox(S.dir);
   }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// MEM-128 review (12-05): a TIMED walk that finds ANOTHER WALK running leaves without queuing a rerun. Before this,
+// two servers whose ticks collided started a second walk 0.1 s after the first (scheduler-e2e MEM-83 failed 2 of 3
+// checks: gaps [4,4,0.1,3.9,0.1,3.9], 7 starts for a ceiling of 5). Event captures still queue (A3 above).
+// ---------------------------------------------------------------------------------------------------------
+export async function walkerCollisionTests({ check, group }) {
+  group('MEM-128 review — a timed walk that finds another walk running does not queue a second walk');
+  const S = makeSandbox('mem128-wcol-');
+  let h = null;
+  try {
+    h = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore', windowsHide: true });
+    writeFileSync(join(S.dir, 'walk.lock'), String(h.pid));            // MEMORY_TIMED_CAPTURE_LOCK: a live walker
+    const w = S.walk();
+    const q = rows(join(S.dir, 'rerun.jsonl'));
+    const last = rows(S.runLog).filter((r) => r.trigger === 'walker').pop();
+    check('walk vs walk: the timed walk exits 0 and says another walk is running',
+      w.status === 0 && /walker lock held.*another walk is running/.test(w.stdout || ''), String(w.stdout || '').slice(-300));
+    check('walk vs walk: ...and queues NO walk for the holder (the running walk covers the store)',
+      !q.some((r) => r.kind === 'walk'), JSON.stringify(q));
+    check('walk vs walk: ...and its run-log row says skipped, queuedRerun false',
+      last && last.outcome === 'skipped' && last.why === 'walker lock held' && last.queuedRerun === false, JSON.stringify(last));
+    // control: the same walk with the walker lock free walks (so the check above is not just "nothing ran")
+    stopChild(h); h = null;
+    (await import('node:fs')).rmSync(join(S.dir, 'walk.lock'), { force: true });   // the stand-in walker is gone
+    const w2 = S.walk();
+    const started = rows(S.runLog).filter((r) => r.trigger === 'walker' && r.outcome === 'started');
+    check('walk vs walk: [control] with no other walk running the same walk runs', w2.status === 0 && started.length >= 1,
+      String(w2.stdout || '').slice(-300));
+  } finally {
+    if (h) stopChild(h);
+    cleanupSandbox(S.dir);
+  }
+}

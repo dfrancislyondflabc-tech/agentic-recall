@@ -1752,9 +1752,10 @@ group('MEM-115 — vectors in one binary sidecar (format 3): same vectors, same 
 // full check counts what the stat-only quick pass missed (A5); the recall canary still ticks (A6). Each with a control.
 // Budget: ~60 s.
 {
-  const { incrementalIndexTests, captureLockTests, fullCheckTests } = await import('./capture-ram.mjs');
+  const { incrementalIndexTests, captureLockTests, fullCheckTests, walkerCollisionTests } = await import('./capture-ram.mjs');
   await incrementalIndexTests({ check, group });
   await captureLockTests({ check, group });
+  await walkerCollisionTests({ check, group });
   await fullCheckTests({ check, group });
 }
 

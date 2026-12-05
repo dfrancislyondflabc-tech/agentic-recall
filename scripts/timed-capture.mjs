@@ -160,15 +160,6 @@ const NESTED = !!(capLock && !DRY && capLock.lockPassedToMe(CAP_PATH));
 if (NESTED) capGot = { ok: true, passed: true };
 if (NESTED && sched) { try { sched.appendWalkerRun({ outcome: 'started', source: SOURCE, nested: true }); } catch (_) { /* best effort */ } }
 
-/** Queue a walk for whoever holds the capture lock, and leave. Never an error: someone owes us a pass. */
-function queueWalkAndExit(why, heldBy) {
-  const queued = capLock ? capLock.requestRerun({ kind: 'walk', source: SOURCE }) : false;
-  console.log(`[timed-capture] skipped: ${why}${heldBy ? ` by pid ${heldBy}` : ''}; ${queued ? 'a walk is queued for the holder' : 'could not queue a walk'}`);
-  if (sched) sched.appendWalkerRun({ outcome: 'skipped', why, source: SOURCE, queuedRerun: queued,
-    ...(Number.isInteger(heldBy) ? { heldBy } : {}) });
-  process.exit(0);
-}
-
 // --dry IS AN INSPECTION, and an inspection writes nothing. It must not take the lock (which would
 // make a real walk starting in the same second skip for no reason) and must not stamp (which would
 // tell every scheduler on the machine that a walk had happened when none had).
@@ -185,9 +176,15 @@ if (sched && !DRY && !NESTED) {
     process.exit(1);
   }
   if (!got.ok) {
-    // The walker-lock holder is a walk (or the audit repair) that is about to take — or already holds —
-    // the capture lock, and the capture-lock holder drains the queue before it lets go (MEM-128).
-    queueWalkAndExit('walker lock held', got.heldBy);
+    // The walker-lock holder is a walk (or the audit repair) over this same store. A TIMED walk carries no news of
+    // its own - the running one covers the store and the next tick catches anything after it - so it leaves WITHOUT
+    // queuing a rerun (a queued walk made two servers whose ticks collide start a second walk 0.1 s after the first:
+    // MEM-83's "one walk per interval", scheduler-e2e, measured 12-05). Event captures (Stop hook, auto-ingest) still
+    // queue: they carry a specific exchange that must not wait for a tick.
+    console.log(`[timed-capture] skipped: walker lock held${Number.isInteger(got.heldBy) ? ` by pid ${got.heldBy}` : ''}; another walk is running over this store`);
+    sched.appendWalkerRun({ outcome: 'skipped', why: 'walker lock held', source: SOURCE, queuedRerun: false,
+      ...(Number.isInteger(got.heldBy) ? { heldBy: got.heldBy } : {}) });
+    process.exit(0);
   }
   // MEM-128: the capture lock, BEFORE the stamp and the `started` row — a walk that queues and leaves
   // has not walked, and must not tell every scheduler on the machine that it did.
