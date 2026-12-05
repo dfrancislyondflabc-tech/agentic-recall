@@ -141,7 +141,12 @@ export async function sharedSearchTests({ check, group }) {
       !imp.isError && !idx.isError && names.some((n) => /kayak-roll$/.test(n)), JSON.stringify({ imp: imp.text.slice(0, 120), names }));
 
     // ---- the shared process exits when idle, and takes its info file with it ----
-    for (const s of servers) await stopChild(s.srv);
+    // On Windows stopChild's tree kill (taskkill /T) also takes the shared process down - it is in the window's process
+    // tree even though it is spawned detached - so it never reaches its idle exit and its info file stays (CI 2.3.0:
+    // left [], files [daemon-*.json]). Here we test the IDLE exit, so on Windows only the window processes are stopped
+    // (as when a client closes them), and the shared process must leave by itself. The finally block still kills trees.
+    const stopWindowOnly = (c) => new Promise((res) => { if (!c || c.exitCode !== null || c.signalCode !== null) return res(); const t = setTimeout(res, 5000); c.once('exit', () => { clearTimeout(t); res(); }); try { c.kill(); } catch (_) { clearTimeout(t); res(); } });
+    for (const s of servers) await (process.platform === 'win32' ? stopWindowOnly(s.srv) : stopChild(s.srv));
     // Every shared process this test started (an idle one may have exited mid-test and a later search started another).
     const pids = () => (readdirSync(ss).filter((f) => /^daemon-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(ss, f), 'utf8')).pid; } catch { return null; } }).filter(Boolean));
     const live = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; } };
