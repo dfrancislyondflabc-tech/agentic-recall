@@ -13,7 +13,8 @@
 //
 // Maintainer tool: needs `git`, `gh` (authenticated) and network. Not part of `npm test`.
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,6 +30,15 @@ const ok = (s) => console.log(`  ok    ${s}`);
 const bad = (s) => { failures++; console.log(`  🟥    ${s}`); };
 const sh = (cmd, args) => execFileSync(cmd, args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const sleep = (s) => new Promise((r) => setTimeout(r, s * 1000));
+// the commit the PUBLISHED tarball says it was built from (its .build-stamp.json), or null
+function stampOf(version) {
+  const dir = mkdtempSync(join(tmpdir(), 'ar-stamp-'));
+  try {
+    const file = execFileSync('npm', ['pack', `${PKG.name}@${version}`, '--silent'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim().split('\n').pop();
+    const json = execFileSync('tar', ['-xzOf', join(dir, file), 'package/.build-stamp.json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    return JSON.parse(json).sha || null;
+  } catch { return null; } finally { rmSync(dir, { recursive: true, force: true }); }
+}
 
 console.log(`after-release check: ${PKG.name}@${V}`);
 
@@ -47,7 +57,16 @@ try {
   tagSha = sh('git', ['rev-list', '-n', '1', TAG]);
   ok(`tag ${TAG} = ${tagSha.slice(0, 7)}`);
   const gitHead = sh('npm', ['view', `${PKG.name}@${V}`, 'gitHead']);
-  gitHead === tagSha ? ok('npm gitHead = the tag') : bad(`npm gitHead ${gitHead.slice(0, 7)} ≠ tag ${tagSha.slice(0, 7)}`);
+  if (gitHead) {
+    gitHead === tagSha ? ok('npm gitHead = the tag') : bad(`npm gitHead ${gitHead.slice(0, 7)} ≠ tag ${tagSha.slice(0, 7)}`);
+  } else {
+    // npm records no gitHead when `npm publish` runs in a git WORKTREE (.git is a file there; 2.3.0 was).
+    // The tarball's own .build-stamp.json (scripts/stamp-build.mjs, written at pack time) names the commit.
+    const stampSha = stampOf(V);
+    stampSha === tagSha
+      ? ok(`npm recorded no gitHead (published from a git worktree); the package's .build-stamp.json = the tag`)
+      : bad(`npm recorded no gitHead, and the package's .build-stamp.json says ${String(stampSha).slice(0, 7)}, not the tag ${tagSha.slice(0, 7)}`);
+  }
 } catch (e) { bad(`tag ${TAG} not found: ${String(e.message).split('\n')[0]}`); }
 try {
   const rel = JSON.parse(sh('gh', ['release', 'view', TAG, '--json', 'tagName,isDraft,isPrerelease']));

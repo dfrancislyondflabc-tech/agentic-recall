@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 
 # The built index — 15 MB of vectors, regenerable in ~3 min with `npm run index`.
 # It also mirrors corpus text, so it must never reach a remote.
