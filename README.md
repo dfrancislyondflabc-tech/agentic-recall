@@ -1510,7 +1510,7 @@ Every Claude session starts its own copy of the server above. With `npx` that is
 for six open sessions — and each copy loads its own indexes and runs its own capture timer.
 
 `agentic-recall-connect` runs **one** server for all of them. It is a small POSIX `sh` script: it
-starts the shared server if its socket is not answering (detached, so it outlives the session that
+starts the shared server if its socket does not accept a connection (detached, so it outlives the session that
 started it), then replaces itself with `nc -U <socket>`. Each session then costs one `nc` process
 (~3 MB); the indexes, the embedding state and the capture timer exist once. Measured with three
 sessions on a 9,500-file store: 748 MB of memory-tool processes with `npx` → 234 MB, same answers.
@@ -1543,23 +1543,37 @@ full path — `npm prefix -g` prints the folder, the script is in its `bin/`):
 
 How it behaves:
 
-- **Which server.** Sessions share a server only when their `MEMORY_*` settings, the package folder
-  and the `node` binary are identical (a checksum of the three names the socket). Two different
-  configurations get two servers, never one mixed one.
+- **Which server.** Sessions share a server only when this code (its folder and file stamps), the `node` binary,
+  `HOME` and every `MEMORY_*` / `EMBED_*` setting are identical, relative paths resolved against each session's own
+  folder first (`lib/sharing-key.js`; the shared search process uses the same rule). Two different configurations get
+  two servers, never one mixed one.
+- **Where.** The socket, its pid file, lock and log live in a folder only you can enter:
+  `$XDG_RUNTIME_DIR/agentic-recall` when that is set and yours, else `~/.agentic-recall/run` (created 0700). The
+  connector checks the folder's owner and mode (a folder open to other users is refused, and the message gives the
+  `chmod` that fixes it) and the socket's owner before it connects.
+- **Alive means the socket accepts.** A socket, pid file or lock left behind by a crash or a reboot is cleared and a
+  new server started — also when the old pid number now belongs to some other process.
 - **One session ends** → only its MCP session closes; the server keeps serving the others.
-- **No session for 10 minutes** (`MEMORY_SHARED_SERVER_IDLE_MIN`) → the server exits and removes its
-  socket; the next session starts a fresh one (which is also how an upgrade takes effect).
+- **No session for 10 minutes** (`MEMORY_SHARED_SERVER_IDLE_MIN`) → the server exits and removes its socket.
+- **Upgrades.** A new version has a new key, so sessions started after an upgrade get a new server running the new
+  code. Sessions already attached stay on the old server until they reconnect (`/mcp` in Claude Code) or restart; the
+  old server exits 10 minutes after its last session closes. Both briefly run side by side on the same store, which is
+  safe (captures take one shared lock).
 - **The server dies** → every attached session's memory tools disconnect (`nc` exits; a call returns
-  "Not connected" at once, it does not hang). The next session
-  that starts — or a reconnect (`/mcp` in Claude Code) — starts a new server. Nothing is lost: the
-  store and the indexes are files, and capture runs from the hook/timer either way.
-- **Log**: `$TMPDIR/agentic-recall-<uid>-<key>.log` beside the socket (rotated at 5 MB on start).
-- **Windows**: not supported (a stock install has no `sh` or `nc`). Keep `npx -y agentic-recall@2` (or
-  `agentic-recall` after `npm i -g`), which is unchanged and remains the default everywhere.
+  "Not connected" at once, it does not hang). The next session that starts — or a reconnect — starts a new server.
+  Nothing is lost: the store and the indexes are files, and capture runs from the hook/timer either way.
+- **The server cannot start** → the connector fails at once, printing the server's exit code and the last lines of
+  its log (`agentic-recall-<key>.log` in the folder above, 0600, rotated at 5 MB on start).
+- **Where sharing is not possible** — a Windows shell (MSYS, Git Bash, Cygwin), no `nc`, an `nc` without unix-socket
+  support (`-U`: netcat-traditional and BusyBox lack it), or a socket path over the OS limit — the connector says so on
+  stderr and runs the ordinary stdio server for that session, so the tools still work.
+- **Windows** (stock): not supported — there is no `sh` to run the script, so npm's `.cmd` wrapper fails before the
+  connector starts. Keep `npx -y agentic-recall@2` (or `agentic-recall` after `npm i -g`), which is unchanged and
+  remains the default everywhere.
 - **Undo**: point the config back at `npx -y agentic-recall@2` and restart the client.
 
 Overrides: `AGENTIC_RECALL_NODE` (which `node`), `AGENTIC_RECALL_NC` (which `nc`),
-`AGENTIC_RECALL_SOCKET_DIR` (where the socket lives; default `$TMPDIR`, else `/tmp`).
+`AGENTIC_RECALL_SOCKET_DIR` (the socket folder; it must be yours and private).
 
 ### 🟥 Capture needs Claude Code's transcripts — retrieval does not
 

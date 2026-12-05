@@ -1652,7 +1652,7 @@ export function registerMemoryTools(server) {
           // if it cannot be used, this window runs the action itself exactly as before.
           try { result = await callShared(args, reqCtx); }
           catch (e) {
-            if (!isTransportError(e)) throw new Error(e.message);
+            if (!isTransportError(e)) throw new Error(e.message, { cause: e });   // the action's own error, kept as `cause`
             warn(`memory(${args.action}): shared search process unavailable (${e.message}) — running it in this window`);
             result = await runReadAction(args);
           }

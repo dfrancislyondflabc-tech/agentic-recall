@@ -35,12 +35,31 @@ be checkable.
   `scripts/shared-server.mjs` (one MCP session per unix-socket connection, shared indexes, one scheduler) and then
   `exec nc -U` — about 3 MB per session instead of an npm wrapper plus a Node server. Measured with three sessions on a
   copy of the author's store: 748 MB (3 × npm exec 99 MB + 3 × server 83 MB + the shared search process 205 MB) →
-  234 MB (3 × nc 2.8 MB + one server 226 MB), same answers. The stdio server is unchanged and remains the default;
-  Windows keeps it.
+  234 MB (3 × nc 2.8 MB + one server 226 MB), same answers. The stdio server is unchanged and remains the default.
+  - **Private socket folder.** Socket, pid file, lock and log live in `$XDG_RUNTIME_DIR/agentic-recall` (when set and
+    yours) or `~/.agentic-recall/run` (0700); `AGENTIC_RECALL_SOCKET_DIR` overrides. The folder's owner and mode are
+    checked (a folder open to other users is refused, with the `chmod` to fix it), the socket's owner is checked before
+    connecting, the log is 0600. (Before release the socket sat in `$TMPDIR`, i.e. the shared `/tmp` on most Linux
+    systems, and the connector attached to any listener at that guessable path.)
+  - **Alive = the socket accepts.** A stale socket, pid file or lock left by a crash or a reboot is cleared and a new
+    server started, even when the old pid now belongs to an unrelated process; the lock records pid, token and start
+    time, and only its holder removes the files.
+  - **Fails fast, or falls back.** A server that exits before serving fails the connector at once with its exit code and
+    last log lines (it used to wait 60 s). Under a Windows shell (MSYS, Git Bash, Cygwin), without `nc`, with an `nc`
+    that has no `-U` (netcat-traditional, BusyBox), or where the socket path is too long, the connector says so and runs
+    the stdio server for that session. Stock Windows (no `sh`) cannot run it at all: use `agentic-recall`.
+  - **One sharing key** (`lib/sharing-key.js`) for the shared server and the shared search process: this code (path and
+    file stamps), node, `HOME`, every `MEMORY_*`/`EMBED_*` setting, with relative paths resolved against the window's
+    folder first. An upgrade therefore starts a NEW shared server for sessions opened after it; sessions already
+    attached stay on the old one, which exits 10 minutes after its last session closes.
 
 ### Fixed
 - **The per-request context is per request.** The read-only mark lib/safe-write.js refuses on lived in one
   process-wide slot, so two overlapping requests could swap it. Each tool call now runs in its own async context.
+- **The shared search process (MEM-125) answers for the window that asked.** A relative `MEMORY_DIR` (or other path
+  setting) is resolved against the window's folder before it is keyed or handed to the search process (which runs in
+  the code's folder); each request carries the window's query-log label (`MEMORY_QUERY_SOURCE`) instead of inheriting
+  the label of whichever window started the process; an error raised by a forwarded action keeps the original as `cause`.
 
 ## [2.2.1] — 2026-11-26
 

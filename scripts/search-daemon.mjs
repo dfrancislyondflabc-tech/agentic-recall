@@ -16,7 +16,7 @@ if (process.env.MEMORY_SHARED_SEARCH_DAEMON !== '1') {
   process.exit(2);
 }
 
-const { beginMcpRequest, endMcpRequest } = await import('../lib/config.js');
+const { beginMcpRequest, endMcpRequest, withQuerySource } = await import('../lib/config.js');
 const { daemonDir, daemonKey, infoPath } = await import('../lib/shared-search.js');
 const { runReadAction } = await import('../tools/memory.js');
 const { invalidate } = await import('../lib/search.js');
@@ -58,7 +58,10 @@ async function pump() {
   try {
     if (pendingInvalidate) { pendingInvalidate = false; invalidate(); forgetStatCache(); }
     beginMcpRequest(job.ctx || {});
-    try { job.resolve({ ok: true, result: await runReadAction(job.args) }); }
+    // The WINDOW's query-log label (sent per request), not whatever this process inherited from the window that
+    // started it.
+    const run = () => runReadAction(job.args);
+    try { job.resolve({ ok: true, result: await (job.querySource ? withQuerySource(job.querySource, run) : run()) }); }
     catch (e) { job.resolve({ ok: false, error: e && e.message ? e.message : String(e) }); }
     finally { endMcpRequest(); }
   } finally {
@@ -84,7 +87,8 @@ const server = http.createServer((req, res) => {
     lastActivity = Date.now();
     if (req.url === '/invalidate') { pendingInvalidate = true; if (!busy && !queue.length) { pendingInvalidate = false; invalidate(); forgetStatCache(); } return send(res, 200, { ok: true }); }
     if (req.url !== '/call' || !body || !body.args || typeof body.args.action !== 'string') return send(res, 404, { error: 'not found' });
-    new Promise((resolve) => { queue.push({ args: body.args, ctx: body.ctx, resolve }); pump(); })
+    new Promise((resolve) => { queue.push({ args: body.args, ctx: body.ctx, resolve,
+      querySource: typeof body.querySource === 'string' && body.querySource.length <= 64 ? body.querySource : null }); pump(); })
       .then((out) => send(res, 200, out), (e) => send(res, 500, { error: String(e && e.message || e) }));
   });
 });

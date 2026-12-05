@@ -1763,8 +1763,10 @@ group('MEM-115 — vectors in one binary sidecar (format 3): same vectors, same 
 // together, one disconnecting leaves the rest, a dead server is restarted by the next session, idle exit; per-request
 // context under overlap (with a control). POSIX only. Budget: ~20 s.
 {
-  const { sharedServerConnectorTests } = await import('./shared-server-connector.mjs');
+  const { sharedServerConnectorTests, connectorHardeningTests } = await import('./shared-server-connector.mjs');
   await sharedServerConnectorTests({ check, group });
+  // MEM-128 review: private socket folder, liveness = accepts, fail fast, stdio fallback, one sharing key. ~15 s.
+  await connectorHardeningTests({ check, group });
 }
 
 // =============================================================================================

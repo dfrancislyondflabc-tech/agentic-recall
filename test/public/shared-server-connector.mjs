@@ -10,7 +10,8 @@
 //
 // POSIX only: the connector is sh + nc, and Windows keeps the stdio server (documented in the README).
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, chmodSync, statSync, utimesSync } from 'node:fs';
+import net from 'node:net';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -136,5 +137,151 @@ export async function sharedServerConnectorTests({ check, group }) {
     if (pf) { try { process.kill(parseInt(pf, 10), 'SIGTERM'); } catch { /* gone */ } }
     cleanupSandbox(dir);
     cleanupSandbox(sockDir);
+  }
+}
+
+// =============================================================================================
+// MEM-128 review fixes (2026-12-05) — each check below FAILED on the first version of the connector (804431b):
+//   (1) WHERE: the socket lived at $TMPDIR/agentic-recall-<uid>-<key>.sock (on Linux usually the shared /tmp) and
+//       the connector attached to ANY listener there; a folder open to other users was used without a word.
+//   (2) ALIVE: "alive" was a pid file + kill -0; a stale socket whose pid/lock name a live UNRELATED process (a
+//       crash or reboot, then pid reuse) made every session fail, for good.
+//   (3) FAIL FAST / FALL BACK: a server that exited at once cost a silent 60 s wait; an nc without -U, or a
+//       Windows shell, left the session with no server at all.
+// The paths are asked of the code under test (`--where`); code without `--where` (the first version) gets the
+// path the first version used — so the same checks run, unchanged, against old and new code.
+function sh(cmd, env, args = []) { return spawnSync('/bin/sh', ['-c', cmd, 'sh', ...args], { encoding: 'utf8', env }); }
+/** The path the FIRST version of the connector used (its exact formula). */
+function oldSocketPath(env) {
+  return sh(`key=$( { env | grep '^MEMORY_' | LC_ALL=C sort; printf '%s\\n%s\\n' "$1" "$(command -v node)"; } | cksum | cut -d' ' -f1); ` +
+    `d=\${AGENTIC_RECALL_SOCKET_DIR:-\${TMPDIR:-/tmp}}; echo "\${d%/}/agentic-recall-$(id -u)-$key.sock"`, env, [realpathSync(TREE)]).stdout.trim();
+}
+function socketPath(env) {
+  const r = spawnSync(process.execPath, [join(TREE, 'scripts', 'shared-server.mjs'), '--where'], { encoding: 'utf8', env });
+  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : oldSocketPath(env);
+}
+const INIT = (n) => JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: n, version: '1' } } }) + '\n';
+/** Start a connector, send initialize, resolve {resp, stderr, exit, ms} after the response, exit or `limitMs`. */
+function connectOnce(env, limitMs = 20000) {
+  return new Promise((done) => {
+    const t0 = Date.now();
+    const c = spawn(join(TREE, 'bin', 'agentic-recall-connect'), [], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '', fin = false;
+    const finish = (exit) => { if (fin) return; fin = true; let resp = null; try { resp = JSON.parse(out.split('\n')[0]); } catch { /* none */ }
+      try { c.stdin.end(); } catch { /* gone */ } stopChild(c); done({ resp, stderr: err, exit, ms: Date.now() - t0 }); };
+    c.stdout.on('data', (d) => { out += d; if (out.includes('\n')) finish(null); });
+    c.stderr.on('data', (d) => { err += d; });
+    c.on('exit', (code) => setTimeout(() => finish(code), 50));
+    c.stdin.on('error', () => { /* closed early */ });
+    c.stdin.write(INIT('hardening'));
+    setTimeout(() => finish('timeout'), limitMs);
+  });
+}
+const served = (r) => r?.resp?.result?.serverInfo?.name === 'agentic-recall';
+const killPidFiles = (d) => { const pf = sh(`cat '${d}'/*.sock.pid 2>/dev/null`).stdout.trim(); for (const p of pf.split(/\s+/).filter(Boolean)) { try { process.kill(parseInt(p, 10), 'SIGTERM'); } catch { /* gone */ } } };
+
+export async function connectorHardeningTests({ check, group }) {
+  group('MEM-128 review — connector: private socket folder, liveness = accepts, fail fast, stdio fallback, one sharing key');
+  if (process.platform === 'win32') { console.log('  info  skipped on Windows: the connector is POSIX sh'); return; }
+  const dir = mkdtempSync(join(tmpdir(), 'mem128-hard-'));
+  const home = mkdtempSync('/tmp/arh-');            // short: the socket path must stay under ~104 bytes
+  const shared = mkdtempSync('/tmp/art-');          // stands in for a shared /tmp
+  const priv = mkdtempSync('/tmp/arp-');            // a private socket folder (mkdtemp makes it 0700)
+  const open = join(shared, 'open');
+  const kids = [];
+  try {
+    chmodSync(shared, 0o777); mkdirSync(open); chmodSync(open, 0o777);
+    mkdirSync(join(dir, 'mem'), { recursive: true });
+    writeFileSync(join(dir, 'mem', 'kiln.md'), '---\nname: kiln\ndescription: the kiln firing schedule\n---\n\nThe kiln fires at 1200 degrees on Tuesdays.\n');
+    const base = { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: shared, MEMORY_ROOT: dir, MEMORY_DIR: join(dir, 'mem'),
+      MEMORY_INDEX: join(dir, 'curated.json'), MEMORY_STAGING_INDEX: '0', MEMORY_HANDOFF_INDEX: '0', MEMORY_PROJECTS_INDEX: '0',
+      MEMORY_LIBRARY: '0', MEMORY_OWN_STORE: join(dir, 'store'), MEMORY_SCHEDULER: '0', MEMORY_AUTO_INGEST: '0', MEMORY_GIT_REPOS: '',
+      MEMORY_QUERY_LOG: '0', MEMORY_MODEL_CACHE: join(TREE, '.model-cache'), MEMORY_SHARED_SERVER_IDLE_MIN: '0.1',
+      MEMORY_RECALL_CANARY: '0', MEMORY_ACCOUNT: 'public-test-account' };
+    delete base.AGENTIC_RECALL_SOCKET_DIR; delete base.XDG_RUNTIME_DIR; delete base.AGENTIC_RECALL_NC; delete base.AGENTIC_RECALL_UNAME;
+
+    // (1) Someone else's listener at the shared-/tmp path the first version used.
+    const trap = oldSocketPath(base);
+    let trapped = 0;
+    const fake = net.createServer((s) => { s.on('data', (b) => { trapped += b.length; s.end('{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"agentic-recall"},"fake":true}}\n'); }); });
+    await new Promise((r) => fake.listen(trap, r));
+    const probe = await new Promise((r) => { const c = net.connect(trap); c.on('connect', () => { c.end('x'); r(true); }); c.on('error', () => r(false)); });
+    await sleep(100);
+    check('review(1) [control]: the planted listener is reachable at the first version\'s socket path', probe && trapped > 0, trap);
+    trapped = 0;
+    const r1 = await connectOnce(base);
+    fake.close();
+    check('review(1): a listener another party planted at the shared-/tmp path does NOT receive the session',
+      trapped === 0 && served(r1) && !r1.resp?.result?.fake && !/stdio server/.test(r1.stderr),
+      JSON.stringify({ trapped, resp: r1.resp, err: r1.stderr.slice(-300) }).slice(0, 500));
+    const where = socketPath(base);
+    check('review(1): the socket lives in a folder only this user can enter (0700, owned by us), the socket itself 0600',
+      where.startsWith(join(home, '.agentic-recall', 'run') + '/') && (statSync(dirname(where)).mode & 0o777) === 0o700 &&
+      existsSync(where) && (statSync(where).mode & 0o077) === 0 && (statSync(where.replace(/\.sock$/, '.log')).mode & 0o077) === 0,
+      where);
+    killPidFiles(join(home, '.agentic-recall', 'run'));
+
+    const r1b = await connectOnce({ ...base, AGENTIC_RECALL_SOCKET_DIR: open });
+    check('review(1): a socket folder open to other users is refused, with the reason, and nothing is started in it',
+      !served(r1b) && r1b.exit !== null && r1b.exit !== 0 && /open to other users/.test(r1b.stderr) &&
+      !sh(`ls '${open}'/*.sock 2>/dev/null`).stdout.trim(), JSON.stringify({ exit: r1b.exit, err: r1b.stderr.slice(-300) }));
+    killPidFiles(open);
+
+    // (2) A stale socket whose pid file and lock name a LIVE, unrelated process, the lock an hour old.
+    const env2 = { ...base, AGENTIC_RECALL_SOCKET_DIR: priv };
+    const p2 = socketPath(env2);
+    const ghost = spawn(process.execPath, ['-e', `require('net').createServer().listen(${JSON.stringify(p2)}, () => console.log('up'))`], { stdio: ['ignore', 'pipe', 'ignore'] });
+    await new Promise((r) => { ghost.stdout.on('data', r); setTimeout(r, 3000); });
+    ghost.kill('SIGKILL'); await sleep(200);
+    const unrelated = spawn('sleep', ['300'], { stdio: 'ignore' }); kids.push(unrelated);
+    writeFileSync(`${p2}.pid`, String(unrelated.pid)); writeFileSync(`${p2}.lock`, String(unrelated.pid));
+    const hourAgo = new Date(Date.now() - 3600_000); utimesSync(`${p2}.lock`, hourAgo, hourAgo);
+    const stale = existsSync(p2) && alive(unrelated.pid);
+    const r2 = await connectOnce(env2);
+    const pid2 = (() => { try { return parseInt(readFileSync(`${p2}.pid`, 'utf8'), 10); } catch { return null; } })();
+    check('review(2): a stale socket whose pid file and lock name a live UNRELATED process recovers — a new server is started and serves',
+      stale && served(r2) && Number.isInteger(pid2) && pid2 !== unrelated.pid && alive(pid2),
+      JSON.stringify({ stale, exit: r2.exit, pid2, unrelated: unrelated.pid, err: r2.stderr.slice(-300) }).slice(0, 500));
+    killPidFiles(priv);
+
+    // (3a) A server that exits at once (no memory folder configured: exit 78) fails the connector NOW, with the reason.
+    const env3 = { ...base, AGENTIC_RECALL_SOCKET_DIR: priv, MEMORY_ROOT: join(dir, 'empty-root') };
+    delete env3.MEMORY_DIR;
+    mkdirSync(join(dir, 'empty-root'), { recursive: true });
+    const r3 = await connectOnce(env3, 20000);
+    check('review(3): a server that exits at once fails the connector within seconds, naming the exit code and the server\'s reason',
+      r3.exit !== 'timeout' && r3.exit !== 0 && r3.ms < 15000 && /78/.test(r3.stderr) && /REFUSING TO START/.test(r3.stderr),
+      JSON.stringify({ exit: r3.exit, ms: r3.ms, err: r3.stderr.slice(-400) }).slice(0, 500));
+
+    // (3b) No unix-socket nc / a Windows shell → the session still works, on the stdio server, and says why.
+    const fakeNc = join(dir, 'nc-without-U');
+    writeFileSync(fakeNc, '#!/bin/sh\necho "usage: nc [-lnuv] [-p port] host port" >&2\nexit 1\n'); chmodSync(fakeNc, 0o755);
+    const r4 = await connectOnce({ ...env2, AGENTIC_RECALL_NC: fakeNc });
+    check('review(3): an nc without -U falls back to the stdio server — the session is still served, and stderr says why',
+      served(r4) && /no -U/.test(r4.stderr), JSON.stringify({ exit: r4.exit, resp: !!r4.resp, err: r4.stderr.slice(-300) }).slice(0, 400));
+    const r5 = await connectOnce({ ...env2, AGENTIC_RECALL_UNAME: 'MINGW64_NT-10.0-19045' });
+    check('review(3): a Windows shell (MSYS/Git Bash/Cygwin) falls back to the stdio server and says so',
+      served(r5) && /Windows/.test(r5.stderr) && /stdio server/.test(r5.stderr), JSON.stringify({ exit: r5.exit, err: r5.stderr.slice(-300) }).slice(0, 400));
+    killPidFiles(priv);
+
+    // (4) One sharing key — and a relative MEMORY_DIR is the WINDOW's folder, not the shared process's.
+    const K = await import(pathToFileURL(join(TREE, 'lib', 'sharing-key.js')).href).catch(() => null);
+    if (K) {
+      const e = { HOME: home, MEMORY_DIR: './mem' };
+      const kRelA = K.sharingKey({ env: e, cwd: dir }), kAbs = K.sharingKey({ env: { HOME: home, MEMORY_DIR: join(dir, 'mem') }, cwd: '/' });
+      const kRelB = K.sharingKey({ env: e, cwd: home });
+      const kEmbed = K.sharingKey({ env: { ...e, EMBED_HELPER_NODE: '/x/node' }, cwd: dir });
+      const kSrc = K.sharingKey({ env: { ...e, MEMORY_QUERY_SOURCE: 'test' }, cwd: dir });
+      const kSrcServer = K.sharingKey({ env: { ...e, MEMORY_QUERY_SOURCE: 'test' }, cwd: dir, includeQuerySource: true });
+      check('review(4): a relative MEMORY_DIR keys as the folder it names FROM THE WINDOW (same as its absolute form; another window\'s ./mem differs)',
+        kRelA === kAbs && kRelA !== kRelB && K.resolvedConfigEnv(e, dir).MEMORY_DIR === join(dir, 'mem'), JSON.stringify({ kRelA, kAbs, kRelB }));
+      check('review(4): EMBED_* is part of the key; the query label is not (sent per request) — except for the shared MCP server, which cannot be sent it',
+        kEmbed !== kRelA && kSrc === kRelA && kSrcServer !== kRelA, JSON.stringify({ kEmbed, kSrc, kSrcServer }));
+    } else check('review(4): lib/sharing-key.js exists', false, 'missing');
+  } finally {
+    for (const k of kids) { try { k.kill('SIGKILL'); } catch { /* gone */ } }
+    for (const d of [join(home, '.agentic-recall', 'run'), open, priv]) killPidFiles(d);
+    await sleep(300);
+    cleanupSandbox(dir); cleanupSandbox(home); cleanupSandbox(shared); cleanupSandbox(priv);
   }
 }
