@@ -841,7 +841,13 @@ const stampOf = (raw) => {
 // re-capture regenerated the same bytes (`unchanged 2`) and a finished exchange stayed marked as
 // still-being-written forever. A stale in-flight flag is worse than no flag: it teaches readers to
 // ignore it.
-const OWN_META = new Set(['type', 'account', 'sessionId', 'sessionTitle', 'ts', 'interjections', 'commits', 'inFlight']);
+// 🟥 MEM-127 (2026-12-05): the session-commit fields MEM-117/118 added (`sessionCommits`, `commitAttemptsFailed`,
+// `commitRunsUnconfirmed`) were written by mdFor but missing here, so every rewrite carried the old lines across as foreign
+// metadata AND wrote fresh ones — one more copy per capture (474 in one file on Daniel's store, 116 files). The file then
+// differed on every pass, so each 5-minute walk rewrote 376 exchanges of one session and rebuilt the whole staging index.
+// Any field mdFor writes must be listed here. test/public/commit-meta-no-dupes.mjs.
+const OWN_META = new Set(['type', 'account', 'sessionId', 'sessionTitle', 'ts', 'interjections', 'commits', 'inFlight',
+  'sessionCommits', 'commitAttemptsFailed', 'commitRunsUnconfirmed']);
 const extraMetaOf = (raw) => {
   const lines = headOf(raw).split('\n');
   const start = lines.findIndex((l) => /^metadata\s*:/.test(l));

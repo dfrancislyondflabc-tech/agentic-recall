@@ -1740,6 +1740,8 @@ group('MEM-115 — vectors in one binary sidecar (format 3): same vectors, same 
   await storeAuditTick({ check, group });
   const { commitsSurviveRewrite } = await import('./commits-survive-rewrite.mjs');
   await commitsSurviveRewrite({ check, group });
+  const { commitMetaNoDupes } = await import('./commit-meta-no-dupes.mjs');
+  await commitMetaNoDupes({ check, group });
   const { vanishBackIsNotNews } = await import('./vanish-back-is-not-news.mjs');
   await vanishBackIsNotNews({ check, group });
 }
