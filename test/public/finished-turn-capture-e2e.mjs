@@ -207,13 +207,17 @@ async function runOnce({ dir, stopReason, waitMs, waitFor }) {
     await srv.rpc('tools/call', { name: 'memory', arguments: { action: 'search', query: 'light oil on the pawls', limit: 2 } });
 
     const stampOf = () => { try { return JSON.parse(readFileSync(join(store, '.last-ingest.json'), 'utf8'))[tx] || null; } catch { return null; } };
+    const walkFinished = () => { try { return readFileSync(runLog, 'utf8').split('\n').some((l) => l.includes('"trigger":"walker"') && l.includes('"outcome":"finished"')); } catch { return false; } };
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
       if (waitFor && capturedMs === null && storeText(store).includes(waitFor)) capturedMs = Date.now() - t0;
       // The file lands BEFORE the run ends: auto-ingest writes the store, then builds the index,
       // then stamps in its `finally`. Wait for the run's own bookkeeping rather than reading it out
       // of a run this harness interrupted; capturedMs still records the first sighting.
-      if (capturedMs !== null && stampOf()) break;
+      // MEM-128: and for the WALK's own terminal row — the walker's children now leave the index build to
+      // the walker (one build per walk, not one per session), so the child's stamp lands a moment BEFORE
+      // the walk finishes; closing the server on the stamp alone cut the walk's `finished` row off.
+      if (capturedMs !== null && stampOf() && walkFinished()) break;
       await sleep(400);
     }
     const r = await srv.rpc('tools/call', { name: 'memory', arguments: { action: 'latest', scope: 'staging', limit: 5 } });

@@ -64,7 +64,7 @@
 // --window-min / MEMORY_CAPTURE_WINDOW_MIN still works, but it is now an ADDITIONAL filter and it
 // is OFF unless asked for. As the selector it was the defect.
 
-import { readdirSync, statSync, readFileSync, existsSync } from 'node:fs';
+import { readdirSync, statSync, readFileSync, existsSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -145,10 +145,34 @@ catch (e) {
   console.error(`[timed-capture] walker lock unavailable (${e?.message || e}); proceeding without it`);
 }
 
+// ---- THE ONE CAPTURE LOCK (MEM-128, A3) --------------------------------------------------------
+// The walk runs its own reconcile build in THIS process, so it is a capture job like any other and takes
+// the same lock as scripts/auto-ingest.js (lib/capture-lock.js). A walk that finds it busy QUEUES a walk
+// for the holder — who runs it before letting go — instead of silently doing nothing until the next
+// tick. A walk the holder runs FOR a queued request arrives with the capture lock PASSED to it: its
+// parent holds both the capture lock and, by that, the right to walk, so it skips the walker lock.
+let capLock = null;
+try { capLock = await import('../lib/capture-lock.js'); }
+catch (e) { console.error(`[timed-capture] capture lock unavailable (${e?.message || e}); proceeding without it`); }
+const CAP_PATH = capLock ? capLock.captureLockPath() : null;
+let capGot = null;
+const NESTED = !!(capLock && !DRY && capLock.lockPassedToMe(CAP_PATH));
+if (NESTED) capGot = { ok: true, passed: true };
+if (NESTED && sched) { try { sched.appendWalkerRun({ outcome: 'started', source: SOURCE, nested: true }); } catch (_) { /* best effort */ } }
+
+/** Queue a walk for whoever holds the capture lock, and leave. Never an error: someone owes us a pass. */
+function queueWalkAndExit(why, heldBy) {
+  const queued = capLock ? capLock.requestRerun({ kind: 'walk', source: SOURCE }) : false;
+  console.log(`[timed-capture] skipped: ${why}${heldBy ? ` by pid ${heldBy}` : ''}; ${queued ? 'a walk is queued for the holder' : 'could not queue a walk'}`);
+  if (sched) sched.appendWalkerRun({ outcome: 'skipped', why, source: SOURCE, queuedRerun: queued,
+    ...(Number.isInteger(heldBy) ? { heldBy } : {}) });
+  process.exit(0);
+}
+
 // --dry IS AN INSPECTION, and an inspection writes nothing. It must not take the lock (which would
 // make a real walk starting in the same second skip for no reason) and must not stamp (which would
 // tell every scheduler on the machine that a walk had happened when none had).
-if (sched && !DRY) {
+if (sched && !DRY && !NESTED) {
   const got = sched.acquireWalkerLock();
   // MEM-62: A LOCK THAT COULD NOT BE CREATED IS NOT A LOCK THAT IS HELD. `skipped: walker lock
   // held` exits 0 because somebody else already walked, which is the NORMAL outcome with five
@@ -161,10 +185,30 @@ if (sched && !DRY) {
     process.exit(1);
   }
   if (!got.ok) {
-    console.log(`[timed-capture] skipped: walker lock held${got.heldBy ? ` by pid ${got.heldBy}` : ''}`);
-    sched.appendWalkerRun({ outcome: 'skipped', why: 'walker lock held', source: SOURCE,
-      ...(Number.isInteger(got.heldBy) ? { heldBy: got.heldBy } : {}) });
-    process.exit(0);
+    // The walker-lock holder is a walk (or the audit repair) that is about to take — or already holds —
+    // the capture lock, and the capture-lock holder drains the queue before it lets go (MEM-128).
+    queueWalkAndExit('walker lock held', got.heldBy);
+  }
+  // MEM-128: the capture lock, BEFORE the stamp and the `started` row — a walk that queues and leaves
+  // has not walked, and must not tell every scheduler on the machine that it did.
+  if (capLock) {
+    capGot = capLock.acquireCaptureLock(CAP_PATH);
+    if (!capGot.ok && !capGot.error) {
+      capLock.requestRerun({ kind: 'walk', source: SOURCE });
+      capGot = capLock.acquireCaptureLock(CAP_PATH);       // the holder may have let go a moment ago
+      if (!capGot.ok && !capGot.error) {
+        sched.releaseWalkerLock();
+        console.log(`[timed-capture] skipped: capture lock held by pid ${capGot.heldBy ?? '?'}; a walk is queued for it`);
+        sched.appendWalkerRun({ outcome: 'skipped', why: 'capture lock held', source: SOURCE, queuedRerun: true,
+          ...(Number.isInteger(capGot.heldBy) ? { heldBy: capGot.heldBy } : {}) });
+        process.exit(0);
+      }
+    }
+    if (!capGot.ok) {
+      console.error(`[timed-capture] FAILED: the capture lock cannot be created (${capGot.error}); no walk ran`);
+      process.exit(1);
+    }
+    process.on('exit', () => { try { capLock.releaseCaptureLock(CAP_PATH, capGot); } catch (_) { /* best effort */ } });
   }
   // SIGKILL runs no exit handler, so a hard-killed walker leaves the lock behind — which is
   // exactly what the pid-liveness check in acquireWalkerLock() is for.
@@ -313,12 +357,14 @@ async function runLagCanary() {
 //
 // Wrapped whole and always awaited before the canary, so the canary's observation includes a repair
 // this tick just made. --dry inspects and writes nothing, so it does not reconcile either.
-async function reconcilePass() {
+async function reconcilePass({ minSec } = {}) {
   if (DRY) return null;
   try {
     const { reconcileIfBehind } = await import('../lib/reconcile.js');
-    const r = await reconcileIfBehind({ force: forceReconcile,
+    const r = await reconcileIfBehind({ force: forceReconcile, ...(minSec !== undefined ? { minSec } : {}),
       log: (m) => console.log(`[timed-capture] ${m}`) });
+    // MEM-128: this build closed every index window this walk's deferred children opened.
+    if (r.outcome === 'agrees' || r.outcome === 'reconciled') clearPendingIfOurs();
     if (r.outcome === 'reconciled') {
       console.log(`[timed-capture] staging index rebuilt: ${r.indexedDocs} docs, ${r.indexedChunks} chunks ` +
         `(${r.reason}; store held ${r.storeFiles}, the index header claimed ${r.indexFiles})`);
@@ -329,6 +375,59 @@ async function reconcilePass() {
   } catch (e) {
     // A reconcile that cannot even load must never be the reason a walk did not happen.
     console.error(`[timed-capture] reconcile skipped: ${e?.message || e}`);
+    return null;
+  }
+}
+
+/** The children of a walk name the walk's lock owner in .pending-index.json (MEM-128); its build clears it. */
+function clearPendingIfOurs() {
+  if (!capLock || !STORE) return;
+  try {
+    const pendingPath = process.env.MEMORY_PENDING_INDEX || join(STORE, '.pending-index.json');
+    const p = JSON.parse(readFileSync(pendingPath, 'utf8'));
+    if (p && p.pid === capLock.lockOwnerPid(CAP_PATH)) unlinkSync(pendingPath);
+  } catch (_) { /* absent or unreadable: nothing of ours to close */ }
+}
+
+/**
+ * The end of every real walk (MEM-128): the terminal row, then let go of the WALKER lock (so a walk that
+ * arrives now queues for us rather than finding a walker it cannot see draining), then run whatever was
+ * queued while we held the capture lock, then let go of that, then exit.
+ */
+async function finishWalk(extra) {
+  walkerFinished(extra);
+  if (DRY || !capLock || !capGot) process.exit(0);
+  if (sched && !NESTED) { try { sched.releaseWalkerLock(); } catch (_) { /* best effort */ } }
+  try {
+    const r = await capLock.drainStandard({ got: capGot, lockPath: CAP_PATH, codeRoot: ROOT, env: childEnvBase,
+      log: (m) => console.log(`[timed-capture] ${m}`), reconcile: () => reconcilePass({ minSec: 0 }) });
+    if (r.batches) console.log(`[timed-capture] ran ${r.ran} queued pass(es)`);
+  } catch (e) {
+    console.error(`[timed-capture] draining the rerun queue failed: ${e?.message || e}`);
+  }
+  process.exit(0);
+}
+
+const childEnvBase = forceReconcile ? { ...process.env, MEMORY_FORCE_RECONCILE: '1' } : { ...process.env };
+delete childEnvBase.MEMORY_INGEST_DEFER_INDEX;
+delete childEnvBase.MEMORY_CAPTURE_LOCK_PASSED;
+
+// ---- THE NIGHTLY FULL CHECK (MEM-128, A5) — see lib/full-check.js --------------------------------
+// Inside the capture lock, after the quick pass and the canary, so it never races a capture and its own
+// rebuild (if it finds anything) is the one index build of this tick. Wrapped whole: the safeguard must
+// never be the reason a walk did not finish.
+async function fullCheckIfDue() {
+  if (DRY || !capGot || !capGot.ok) return null;
+  try {
+    const fc = await import('../lib/full-check.js');
+    const due = fc.fullCheckDue();
+    if (!due.due) return null;
+    console.log(`[timed-capture] full check due (${due.why}); comparing every store file with the index`);
+    const row = await fc.runFullCheck({ trigger: due.why, log: (m) => console.log(`[timed-capture] ${m}`) });
+    if (row && row.outcome === 'checked' && row.missed && row.missed.total === 0) clearPendingIfOurs();
+    return row;
+  } catch (e) {
+    console.error(`[timed-capture] full check skipped: ${e?.message || e}`);
     return null;
   }
 }
@@ -348,15 +447,18 @@ if (!active.length) {
   console.log('[timed-capture] every transcript is captured up to its current size; nothing to capture');
   const rec = await reconcilePass();
   await runLagCanary();
-  walkerFinished({ sessions: 0, deferred: 0, why: 'nothing uncaptured', ...excludedRow,
+  await fullCheckIfDue();
+  await finishWalk({ sessions: 0, deferred: 0, why: 'nothing uncaptured', ...excludedRow,
     ...(rec ? { reconcile: rec.outcome, ...(rec.reason ? { reconcileReason: rec.reason } : {}),
       ...(rec.error ? { reconcileError: String(rec.error).slice(0, 300) } : {}) } : {}) });
-  process.exit(0);
 }
 
 console.log(`[timed-capture] ${active.length} uncaptured session(s)` +
   (deferred ? `, ${deferred} deferred to the next run (cap ${MAX_SESSIONS})` : ''));
-const childEnv = forceReconcile ? { ...process.env, MEMORY_FORCE_RECONCILE: '1' } : process.env;
+// MEM-128: the children write the store and leave the index to THIS walk's one reconcile build below —
+// N uncaptured sessions used to be N full staging-index builds (each ~800 MB at its peak), back to back.
+// Only with the capture lock actually held (or passed to us): without it a child must build for itself.
+const childEnv = capLock && capGot && capGot.ok && !capGot.none ? capLock.passedLockEnv(childEnvBase) : childEnvBase;
 let failedSessions = 0;
 for (const t of active) {
   console.log(`[timed-capture] ${t.session} (${t.ageMin.toFixed(1)} min ago, ` +
@@ -377,10 +479,13 @@ for (const t of active) {
 // no-op here — a child that captured has already rebuilt — but a tick whose every child FAILED, or
 // whose children all skipped on their own debounce, is exactly a tick where the store can be ahead
 // of the index and nobody has looked.
-const rec = await reconcilePass();
+// MEM-128: the children deferred their builds to this one, so it must not be debounced (minSec 0) —
+// a rewrite moves the digest but not the count, and the 120 s debounce would hold it for a tick.
+const rec = await reconcilePass({ minSec: childEnv.MEMORY_INGEST_DEFER_INDEX === '1' ? 0 : undefined });
 await runLagCanary();
+await fullCheckIfDue();
 // The reconcile ERROR rides on the row too (MEM-91): it used to go to stderr only, which for a
 // launchd run is a file in /tmp that a reboot erases and for a server-spawned walker is nowhere.
-walkerFinished({ sessions: active.length, deferred, failed: failedSessions, ...excludedRow,
+await finishWalk({ sessions: active.length, deferred, failed: failedSessions, ...excludedRow,
   ...(rec ? { reconcile: rec.outcome, ...(rec.reason ? { reconcileReason: rec.reason } : {}),
     ...(rec.error ? { reconcileError: String(rec.error).slice(0, 300) } : {}) } : {}) });

@@ -17,7 +17,9 @@
 //    and thinking blocks, which is where every credential in 50 MB of measured
 //    transcript actually lived.
 // 3. A LOCK. Two sessions can end within a second of each other; a half-written
-//    index is worse than a stale one. Second runner exits rather than queues.
+//    index is worse than a stale one. Since MEM-128 it is the ONE capture lock (lib/capture-lock.js),
+//    shared with the walker's build and the audit repair, and a second runner QUEUES a rerun for the
+//    holder instead of just exiting.
 // 4. It is INCREMENTAL twice over — the extractor skips exchanges whose file is
 //    byte-identical, and buildIndex reuses vectors by mtime+hash — so the steady
 //    state is "a few new documents", not "re-embed the world".
@@ -54,7 +56,9 @@ function runLog(outcome, extra = {}) {
   // SAYING SO, which must not consume the terminal line describing what this run then did about it.
   // `swept` (MEM-55) names the debris of an earlier death and likewise describes housekeeping, not
   // the outcome of THIS run.
-  if (outcome !== 'started' && outcome !== 'crash-recovered' && outcome !== 'swept') {
+  // MEM-128: the holder's catch-up build after QUEUED passes is a second, separate fact about the index
+  // (its own `reconciled` row, marked `after: 'queued passes'`), not a second verdict on this run.
+  if (outcome !== 'started' && outcome !== 'crash-recovered' && outcome !== 'swept' && extra.after !== 'queued passes') {
     if (runLogged) return;              // one terminal line per run, whichever exit is reached first
     runLogged = true;
   }
@@ -79,7 +83,7 @@ process.on('exit', () => runLog('exited', {}));
 
 let ownStoreDir, stagingIndexPath, memoryRoots, rootsForCorpus, localConfig, connectorRecentlyOn, buildIndex, homedir,
     compareStoreToIndex, reconcileReason, reconcileAllowed, stampReconcile, reconcileStampPath, reconcileMinSec,
-    forceReconcileEnv, excludedSessionReason;
+    forceReconcileEnv, excludedSessionReason, reconcileIfBehind, capLock;
 try {
   ({ homedir } = await import('node:os'));
   ({ excludedSessionReason } = await import('../lib/capturable.js'));
@@ -88,7 +92,8 @@ try {
   ({ connectorRecentlyOn } = await import('../lib/heartbeat.js'));
   ({ buildIndex } = await import('../lib/index-store.js'));
   ({ compareStoreToIndex, reconcileReason, reconcileAllowed, stampReconcile, reconcileStampPath,
-     reconcileMinSec, forceReconcileEnv } = await import('../lib/reconcile.js'));
+     reconcileMinSec, forceReconcileEnv, reconcileIfBehind } = await import('../lib/reconcile.js'));
+  capLock = await import('../lib/capture-lock.js');                  // MEM-128 A3: the ONE capture lock
   if (!process.env.MEMORY_INGEST_LOG && ownStoreDir()) RUN_LOG = join(ownStoreDir(), '.ingest-runs.jsonl');
 } catch (e) {
   console.error('[auto-ingest] FAILED before start:', e.message);
@@ -329,34 +334,41 @@ if (DEBOUNCE_SEC > 0 && stamps[txKey]) {
 // lock survived with a pid that no longer existed — and the age-only rule would
 // have blocked the NEXT session's ingest for 28 more minutes for no reason.
 // Age is the fallback; liveness is the real test.
-const processAlive = (pid) => {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
-};
+const processAlive = capLock.processAlive;
 
-const lock = join(store, '.auto-ingest.lock');
-// ATOMIC, OR IT IS NOT A LOCK. `existsSync` then `writeFileSync` is a check-then-act gap: measured
-// with a hook and a timed run started together, 20 trials -- both proceeded 8 times, and 6 of those
-// left the index one document short of the store while BOTH log lines said "captured". `wx` makes
-// creation the test; the liveness check runs only when creation fails.
-const tryLock = () => { try { writeFileSync(lock, String(process.pid), { flag: 'wx' }); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; } };
-if (!tryLock()) {
-  let age = 0, holder = NaN;
-  try { age = (Date.now() - statSync(lock).mtimeMs) / 1000; } catch (_) { /* vanished between the two calls */ }
-  try { holder = parseInt(readFileSync(lock, 'utf8').trim(), 10); } catch (_) { /* unreadable = treat as dead */ }
-  if (processAlive(holder)) {
-    log(`another run (pid ${holder}) holds the lock; exiting`);
-    runLog('skipped', { why: `lock held by live pid ${holder}` });
-    process.exit(0);
-  }
-  log(`lock held by dead pid ${holder || '?'} (${age.toFixed(0)}s old); taking it`);
-  try { unlinkSync(lock); } catch (_) { /* someone else already cleared it */ }
-  if (!tryLock()) {                     // lost the race to another run that saw the same dead pid
-    log('lock taken by another run while clearing a dead one; exiting');
-    runLog('skipped', { why: 'lock raced' });
-    process.exit(0);
-  }
+// ---- THE ONE CAPTURE LOCK (MEM-128, A3) -------------------------------------------------------
+// Still store/.auto-ingest.lock — the same file, so an old-code run and this one still exclude each
+// other — but now shared with the walker's own reconcile build and the audit repair (lib/capture-lock.js
+// says why: two ~800 MB builds of the same index were measured running side by side). And a run that
+// finds it busy NO LONGER JUST EXITS: it queues "run me again" for the holder, tries once more (the
+// holder may have finished in between), and only then exits 0 — the holder owes it a pass, which it
+// runs before it lets go. A Stop-hook capture that loses the race is therefore delayed by at most one
+// pass, never until the next 5-minute tick.
+const lock = capLock.captureLockPath(store);
+let lockGot = capLock.acquireCaptureLock(lock);
+if (!lockGot.ok && lockGot.error) {
+  log(`cannot create the capture lock (${lockGot.error}: ${lock})`);
+  runLog('failed', { stage: 'lock', error: `capture lock unwritable: ${lockGot.error}` });
+  process.exit(1);
 }
+if (!lockGot.ok) {
+  const firstHolder = lockGot.heldBy;
+  const queued = capLock.requestRerun({ kind: 'ingest', transcript, timed: TIMED, source: TIMED ? 'timed' : 'hook' });
+  lockGot = capLock.acquireCaptureLock(lock);           // the holder may have let go a moment ago
+  if (!lockGot.ok) {
+    log(`another run (pid ${lockGot.heldBy ?? firstHolder}) holds the capture lock; ${queued ? 'queued a rerun for it' : 'could NOT queue a rerun'}; exiting`);
+    console.log(queued ? 'queued: another capture holds the lock and will run this one right after it' : 'not queued');
+    runLog('skipped', { why: `lock held by live pid ${lockGot.heldBy ?? firstHolder}`, queuedRerun: queued });
+    process.exit(0);
+  }
+  // We hold it now, and our own request is in the queue: the drain below runs it as a second pass,
+  // which the debounce turns into a stat() if this run already captured everything.
+}
+if (lockGot.tookFrom) log(`lock held by dead pid ${lockGot.tookFrom}; taken`);
+// DEFERRED INDEX (MEM-128). A child the holder spawned with the lock passed writes the store and leaves
+// the ONE index build to the holder, which runs it after all its children — N sessions per walk cost
+// one build, not N. Never for a run that found a dead run's marker: that one rebuilds itself.
+let deferIndexTo = capLock.indexDeferredToHolder(lock);
 
 // ---- SWEEP THE DEBRIS OF A KILLED WRITER (MEM-55) --------------------------------------------
 //
@@ -439,6 +451,7 @@ try {
   const p = JSON.parse(readFileSync(pendingPath, 'utf8'));
   if (p && p.pid !== process.pid && !processAlive(p.pid)) crashPending = p;
 } catch (_) { /* absent, unreadable or half-written: no marker is not a crash */ }
+if (crashPending) deferIndexTo = null;
 
 // THE DEBOUNCE STAMP RECORDS THE SIZE THE EXTRACTOR READ, not the size when it finished. Stamping
 // afterwards recorded anything appended DURING the run as already captured: reproduced -- an exchange
@@ -461,8 +474,10 @@ if (crashPending) {
   runLog('crash-recovered', { deadPid: crashPending.pid, pendingAt: crashPending.at,
     pendingSession: crashPending.session ?? null, pendingTranscriptBytes: crashPending.transcriptBytes ?? null });
 }
-try { writeFileSync(pendingPath, JSON.stringify({ at: new Date().toISOString(), pid: process.pid,
-  session: sessionForLog, transcriptBytes: sizeAtStart }) + '\n', 'utf8'); } catch (_) { /* a marker that cannot be written must not stop an ingest */ }
+// A deferred child's window is closed by its HOLDER's build, so the marker names the holder: alive while
+// the build is still owed, dead (and therefore a crash signature) if the holder dies before it.
+try { writeFileSync(pendingPath, JSON.stringify({ at: new Date().toISOString(), pid: deferIndexTo || process.pid,
+  session: sessionForLog, transcriptBytes: sizeAtStart, ...(deferIndexTo ? { deferredBy: process.pid } : {}) }) + '\n', 'utf8'); } catch (_) { /* a marker that cannot be written must not stop an ingest */ }
 
 try {
   const before = existsSync(store) ? readdirSync(store).filter((f) => f.endsWith('.md')).length : 0;
@@ -544,6 +559,12 @@ try {
     runLog('reconciled', { reason, storeFiles: after, indexFiles,
       indexedDocs: report.filesIndexed, indexedChunks: report.chunkCount,
       ...(report.filesFailed ? { docsFailed: report.filesFailed } : {}) });
+  } else if (deferIndexTo) {
+    // MEM-128: the store is written; the holder (pid deferIndexTo) builds the index once for all of its
+    // children. `stored` is terminal but NOT a repair (lib/ingest-health.js): it does not claim the
+    // index caught up, the holder's `reconciled`/`finished` row does.
+    log(`${newExchanges} new exchange(s)${rewritten ? `, ${rewritten} rewritten` : ''}; index build deferred to pid ${deferIndexTo}`);
+    runLog('stored', { newExchanges, ...(rewritten ? { rewritten } : {}), storeFiles: after, indexDeferredTo: deferIndexTo });
   } else {
     log(`${newExchanges} new exchange(s)${rewritten ? `, ${rewritten} rewritten` : ''}; refreshing staging index`);
     // `staging` above is rootsForCorpus('staging'), NOT !primary. There are three corpora now, and
@@ -613,8 +634,29 @@ try {
       writeFileSync(stampFile, JSON.stringify(stamps, null, 2) + '\n', 'utf8');
     } catch (_) { /* a missing stamp only costs a redundant run */ }
   }
-  // The index-pending window is closed only by a run that actually got through it.
-  if (!failed) { try { unlinkSync(pendingPath); } catch (_) { /* already gone */ } }
-  // Release only OUR lock. An unconditional unlink removed whichever run held it.
-  try { if (parseInt(readFileSync(lock, 'utf8').trim(), 10) === process.pid) unlinkSync(lock); } catch (_) { /* best effort */ }
+  // The index-pending window is closed only by a run that actually got through it — and for a deferred
+  // child that is its holder's build, not this run (the holder clears the marker that names it).
+  if (!failed && !deferIndexTo) { try { unlinkSync(pendingPath); } catch (_) { /* already gone */ } }
+}
+// ---- THE HOLDER'S DUTY (MEM-128 A3): run every pass that was queued while we held the lock --------
+// Then release only OUR lock (an unconditional unlink removed whichever run held it), and look once
+// more. A passed lock is our parent's: it drains, we do not.
+try {
+  const ran = await capLock.drainStandard({ got: lockGot, lockPath: lock, codeRoot: ROOT, log,
+    reconcile: async () => {
+      const r = await reconcileIfBehind({ staging: rootsForCorpus('staging'), idxPath: stagingIdx, minSec: 0, stampPath: reconcileStamp, log });
+      if (r.outcome === 'reconciled') runLog('reconciled', { reason: r.reason, storeFiles: r.storeFiles, indexFiles: r.indexFiles,
+        indexedDocs: r.indexedDocs, indexedChunks: r.indexedChunks, after: 'queued passes' });
+      if (r.outcome === 'agrees' || r.outcome === 'reconciled') clearPendingIfMine();
+      return r;
+    } });
+  if (ran.batches) log(`ran ${ran.ran} queued pass(es) in ${ran.batches} batch(es)${ran.leftQueued ? '; more remain queued' : ''}`);
+} catch (e) {
+  log(`draining the rerun queue failed: ${e?.message || e}`);
+  capLock.releaseCaptureLock(lock, lockGot);
+}
+
+/** The holder's build just closed every window its deferred children opened. */
+function clearPendingIfMine() {
+  try { const p = JSON.parse(readFileSync(pendingPath, 'utf8')); if (p && p.pid === capLock.lockOwnerPid(lock)) unlinkSync(pendingPath); } catch (_) { /* absent */ }
 }

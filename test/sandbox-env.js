@@ -73,7 +73,12 @@ export const REDIRECTS = Object.freeze({
   // every `npm test`.
   MEMORY_STORE_AUDIT_STAMP: 'store-audit-last.json',
   MEMORY_STORE_AUDIT_LOCK: 'store-audit.lock',
-  MEMORY_STORE_SNAPSHOT_DIR: 'store-snapshots'
+  MEMORY_STORE_SNAPSHOT_DIR: 'store-snapshots',
+  // MEM-128: the capture rerun queue (lib/capture-lock.js) and the nightly full check's log
+  // (lib/full-check.js). Unredirected, a spawned walker would drain the REAL queue and append test rows
+  // to the REAL .full-check.jsonl — whose newest row is what tells the walker the check already ran.
+  MEMORY_CAPTURE_RERUN: 'capture-rerun.jsonl',
+  MEMORY_FULL_CHECK_LOG: 'full-check.jsonl'
 });
 
 /**

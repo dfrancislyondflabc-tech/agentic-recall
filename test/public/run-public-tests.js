@@ -1747,6 +1747,18 @@ group('MEM-115 — vectors in one binary sidecar (format 3): same vectors, same 
 }
 
 // =============================================================================================
+// MEM-128 — CAPTURE RAM: an incremental build equals a full rebuild and appends to the vector sidecar without loading the
+// cache (A4); ONE capture job at a time, a busy job queues and the holder runs it, three at once all land (A3); the nightly
+// full check counts what the stat-only quick pass missed (A5); the recall canary still ticks (A6). Each with a control.
+// Budget: ~60 s.
+{
+  const { incrementalIndexTests, captureLockTests, fullCheckTests } = await import('./capture-ram.mjs');
+  await incrementalIndexTests({ check, group });
+  await captureLockTests({ check, group });
+  await fullCheckTests({ check, group });
+}
+
+// =============================================================================================
 // The OTHER half of that claim, and the half a fresh install actually experiences: capture having
 // run is worth nothing if the running server cannot then read it. scheduler-e2e loads the staging
 // scope only AFTER the index exists, which is the one order in which A-D1 cannot bite; this loads
