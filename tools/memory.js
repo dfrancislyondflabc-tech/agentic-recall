@@ -14,7 +14,7 @@ import { join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { spawnSyncHidden } from '../lib/child.js';   // MEM-83: no console window on Windows
-import { memoryDir, memoryRoots, CORPORA, rootsForCorpus, indexPathForCorpus, beginMcpRequest, endMcpRequest,
+import { memoryDir, memoryRoots, CORPORA, rootsForCorpus, indexPathForCorpus, beginMcpRequest, endMcpRequest, runInRequestContext,
          libraryCorpora, allCorpora, libraryBaseDir, isValidCategoryName,
          librarySuppressedReason } from '../lib/config.js';
 import { loadCorpus, resolveDoc, setTier, parseFrontmatter } from '../lib/corpus.js';
@@ -1640,6 +1640,8 @@ export function registerMemoryTools(server) {
         limit: Number.isFinite(Number(args.limit)) ? Number(args.limit) : undefined
       });
       const t0 = Date.now();
+      // MEM-128: this request's context is ITS OWN for every await below (see runInRequestContext).
+      return runInRequestContext(reqCtx, async () => {
       try {
         // Before anything can write: an argument this tool does not know, on an action
         // that writes, is refused by name. See WRITE_ACTIONS above for why only writes.
@@ -1690,6 +1692,7 @@ export function registerMemoryTools(server) {
         // the suite's direct handler calls contaminated the log for two days).
         endMcpRequest();
       }
+      });
     };
 
   // THE READ TOOL KEEPS THE NAME `memory`, so every existing call keeps working untouched — the

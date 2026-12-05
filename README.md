@@ -1503,6 +1503,64 @@ claude mcp add memory --scope user -- npx -y agentic-recall@2
 Existing Claude Code sessions pick it up on the **next** session, not the
 current one.
 
+### One shared server for every session (macOS and Linux) — `agentic-recall-connect`
+
+Every Claude session starts its own copy of the server above. With `npx` that is an npm wrapper
+(~40 MB) plus a Node server (~37 MB before it loads any index) **per session** — measured at ~460 MB
+for six open sessions — and each copy loads its own indexes and runs its own capture timer.
+
+`agentic-recall-connect` runs **one** server for all of them. It is a small POSIX `sh` script: it
+starts the shared server if its socket is not answering (detached, so it outlives the session that
+started it), then replaces itself with `nc -U <socket>`. Each session then costs one `nc` process
+(~3 MB); the indexes, the embedding state and the capture timer exist once. Measured with three
+sessions on a 9,500-file store: 748 MB of memory-tool processes with `npx` → 234 MB, same answers.
+
+Install it once (this also drops npx's wrapper):
+
+```bash
+npm i -g agentic-recall@2
+```
+
+Claude Code:
+
+```bash
+claude mcp add memory --scope user -e MEMORY_DIR=/path/to/your/memories -- agentic-recall-connect
+```
+
+Claude Desktop (`claude_desktop_config.json`; GUI apps may not see your shell's PATH, so give the
+full path — `npm prefix -g` prints the folder, the script is in its `bin/`):
+
+```json
+{
+  "mcpServers": {
+    "memory": {
+      "command": "/usr/local/bin/agentic-recall-connect",
+      "env": { "MEMORY_DIR": "/path/to/your/memories", "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin" }
+    }
+  }
+}
+```
+
+How it behaves:
+
+- **Which server.** Sessions share a server only when their `MEMORY_*` settings, the package folder
+  and the `node` binary are identical (a checksum of the three names the socket). Two different
+  configurations get two servers, never one mixed one.
+- **One session ends** → only its MCP session closes; the server keeps serving the others.
+- **No session for 10 minutes** (`MEMORY_SHARED_SERVER_IDLE_MIN`) → the server exits and removes its
+  socket; the next session starts a fresh one (which is also how an upgrade takes effect).
+- **The server dies** → every attached session's memory tools disconnect (`nc` exits; a call returns
+  "Not connected" at once, it does not hang). The next session
+  that starts — or a reconnect (`/mcp` in Claude Code) — starts a new server. Nothing is lost: the
+  store and the indexes are files, and capture runs from the hook/timer either way.
+- **Log**: `$TMPDIR/agentic-recall-<uid>-<key>.log` beside the socket (rotated at 5 MB on start).
+- **Windows**: not supported (a stock install has no `sh` or `nc`). Keep `npx -y agentic-recall@2` (or
+  `agentic-recall` after `npm i -g`), which is unchanged and remains the default everywhere.
+- **Undo**: point the config back at `npx -y agentic-recall@2` and restart the client.
+
+Overrides: `AGENTIC_RECALL_NODE` (which `node`), `AGENTIC_RECALL_NC` (which `nc`),
+`AGENTIC_RECALL_SOCKET_DIR` (where the socket lives; default `$TMPDIR`, else `/tmp`).
+
 ### 🟥 Capture needs Claude Code's transcripts — retrieval does not
 
 **Retrieval works everywhere.** Point `MEMORY_DIR` at any folder of markdown and search, absence
@@ -1779,6 +1837,13 @@ Nothing here is a hard limit; they are the numbers, so you can decide.
 | `MEMORY_SECTION_MIN_COUNT` | `3` — a document needs this many `##` sections to be worth splitting |
 | `MEMORY_SECTION_KEEP_VERSIONS` | `3` — how many newest version-sections keep hot tier; older ones are demoted to archive (still searchable, no boost) |
 | `MEMORY_SECTION_DESC_CHARS` | `0` — prose appended to a section's description. **Measured harmful above 0**; kept only so the measurement can be repeated |
+| `MEMORY_INCREMENTAL_INDEX` | `1` — a rebuild reuses the previous index's vector **slots** without reading its sidecar, appends only new vectors to a clone of it, and loads the vector cache only for big batches. `0` restores the full build path (MEM-128) |
+| `MEMORY_SIDECAR_COMPACT_RATIO` | `0.25` — once this share of the vector sidecar's slots belong to changed or deleted documents, the next build rewrites it compacted (streamed) |
+| `MEMORY_INDEX_STREAM_WRITE` | on by default — the index JSON is written to disk one document at a time instead of built as one string first (same bytes, a few hundred MB less peak memory on a large store); `0` restores the one-string write |
+| `MEMORY_CACHE_LAZY_MIN` | `256` — a build loads the vector cache only when it has more than this many texts left to embed |
+| `MEMORY_CAPTURE_RERUN` | `<store>/.capture-rerun.jsonl` — the queue a capture job writes when another one holds the capture lock; the holder runs it before letting go |
+| `MEMORY_FULL_CHECK` | `1` — the nightly full store-vs-index check (`0` turns it off). `MEMORY_FULL_CHECK_HOURS` (`2-5`, local) is its window; it also runs at once after an embedding-model change. Log: `<store>/.full-check.jsonl` (`MEMORY_FULL_CHECK_LOG`); one-line summary: `node scripts/full-check.mjs --summary` |
+| `MEMORY_SHARED_SERVER_IDLE_MIN` | `10` — the shared server (`agentic-recall-connect`) exits after this many minutes with no session attached |
 
 ### Section documents (`MEMORY_SECTION_DOCS`) — on by default
 

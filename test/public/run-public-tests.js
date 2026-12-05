@@ -1759,6 +1759,15 @@ group('MEM-115 — vectors in one binary sidecar (format 3): same vectors, same 
 }
 
 // =============================================================================================
+// MEM-128 A9 — ONE SHARED MCP SERVER for every session via the sh connector (nc -U): own handshake per session, served
+// together, one disconnecting leaves the rest, a dead server is restarted by the next session, idle exit; per-request
+// context under overlap (with a control). POSIX only. Budget: ~20 s.
+{
+  const { sharedServerConnectorTests } = await import('./shared-server-connector.mjs');
+  await sharedServerConnectorTests({ check, group });
+}
+
+// =============================================================================================
 // The OTHER half of that claim, and the half a fresh install actually experiences: capture having
 // run is worth nothing if the running server cannot then read it. scheduler-e2e loads the staging
 // scope only AFTER the index exists, which is the one order in which A-D1 cannot bite; this loads

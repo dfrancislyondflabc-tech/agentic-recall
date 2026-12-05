@@ -10,6 +10,38 @@ returns, or what a file on disk looks like. Internal refactors are left out. Whe
 because something measurably went wrong, the number is given — this project's claims are supposed to
 be checkable.
 
+## [Unreleased]
+
+### Changed — capture costs what changed (MEM-128)
+- **A capture of one new exchange no longer rebuilds the whole staging index in memory or on disk.** Measured on a
+  copy of the author's store (9,526 files, 56,785 vectors × 1024): peak RSS of a one-exchange capture 1,797 MB →
+  612 MB (549 MB warm), data written per capture 556 MB → 66 MB (the index JSON only), one walk over two sessions
+  37.7 s / 1,799 MB / 1,113 MB written → 22.1 s / 549 MB / 66 MB. The build parses the previous index without reading its vector sidecar (slots stay numbers),
+  clones the old sidecar (APFS: shared blocks) and APPENDS only new vectors, compacts it (streamed) once 25% of its
+  slots are dead, reuses unchanged chunk vectors of a changed document, and loads the vector cache only for big batches. The index
+  JSON is streamed to disk one document at a time instead of built as one string (same bytes; `MEMORY_INDEX_STREAM_WRITE=0`
+  restores the old write).
+  Format 3 is unchanged: every existing reader reads the new files. `MEMORY_INCREMENTAL_INDEX=0` restores the old path.
+- **One capture job at a time, and nothing is dropped.** The walker's own build and the hourly audit repair now take the
+  same lock as auto-ingest (`store/.auto-ingest.lock`, unchanged name). A job that finds it busy queues a rerun
+  (`store/.capture-rerun.jsonl`) instead of exiting; the holder runs every queued pass before it lets go. The children
+  of a walk leave the index to the walk: N sessions per walk = one build.
+- **Nightly full check.** Once a night (02:00–05:00 local) and after an embedding-model change, the walker compares every
+  store file (content hash) with the index, re-indexes anything missing/changed/deleted, and records how many items the
+  quick stat-only passes missed in `store/.full-check.jsonl`. `node scripts/full-check.mjs --summary` prints one line.
+
+### Added
+- **`agentic-recall-connect` — one shared server for every session (macOS/Linux).** A POSIX sh connector that starts
+  `scripts/shared-server.mjs` (one MCP session per unix-socket connection, shared indexes, one scheduler) and then
+  `exec nc -U` — about 3 MB per session instead of an npm wrapper plus a Node server. Measured with three sessions on a
+  copy of the author's store: 748 MB (3 × npm exec 99 MB + 3 × server 83 MB + the shared search process 205 MB) →
+  234 MB (3 × nc 2.8 MB + one server 226 MB), same answers. The stdio server is unchanged and remains the default;
+  Windows keeps it.
+
+### Fixed
+- **The per-request context is per request.** The read-only mark lib/safe-write.js refuses on lived in one
+  process-wide slot, so two overlapping requests could swap it. Each tool call now runs in its own async context.
+
 ## [2.2.1] — 2026-11-26
 
 ### Fixed

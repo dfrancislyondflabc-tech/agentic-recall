@@ -1,0 +1,52 @@
+#!/bin/sh
+# agentic-recall-connect — attach this Claude session to the ONE shared agentic-recall server
+# (MEM-128, A9). macOS and Linux. Use it in place of `npx -y agentic-recall` in your MCP config:
+#
+#   "memory": { "command": "agentic-recall-connect", "env": { "MEMORY_DIR": "/path/to/memories" } }
+#
+# What it does: works out which shared server this configuration belongs to (a checksum of every MEMORY_*
+# variable, this package's folder and the node binary — two configurations never share a server), starts
+# that server if its socket is not alive (scripts/shared-server.mjs --spawn: detached, so it outlives this
+# session), then REPLACES ITSELF with `nc -U <socket>`. The session's process is then one nc (~1 MB)
+# instead of an npm wrapper plus a Node server (~77 MB).
+#
+# If the shared server dies, nc exits and this session's memory tools disconnect; the next session to
+# start (or a reconnect, /mcp in Claude Code) starts a new server. Windows: not supported (no sh/nc in a
+# stock install) — keep `agentic-recall` (stdio), which is unchanged.
+#
+# Overrides: AGENTIC_RECALL_NODE (node binary), AGENTIC_RECALL_SOCKET_DIR (where the socket lives;
+# default $TMPDIR, else /tmp), AGENTIC_RECALL_NC (nc binary).
+set -u
+
+self=$0
+while [ -h "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+pkg=$(cd "$(dirname "$self")/.." && pwd -P)
+
+node=${AGENTIC_RECALL_NODE:-$(command -v node 2>/dev/null)}
+nc=${AGENTIC_RECALL_NC:-$(command -v nc 2>/dev/null)}
+if [ -z "$node" ]; then echo "agentic-recall-connect: node not found on PATH (set AGENTIC_RECALL_NODE)" >&2; exit 127; fi
+if [ -z "$nc" ]; then echo "agentic-recall-connect: nc not found — use the stdio server (agentic-recall) instead" >&2; exit 127; fi
+
+key=$( { env | grep '^MEMORY_' | LC_ALL=C sort; printf '%s\n%s\n' "$pkg" "$node"; } | cksum | cut -d' ' -f1)
+dir=${AGENTIC_RECALL_SOCKET_DIR:-${TMPDIR:-/tmp}}
+dir=${dir%/}
+sock="$dir/agentic-recall-$(id -u)-$key.sock"
+
+alive() {
+  [ -S "$sock" ] || return 1
+  pid=$(cat "$sock.pid" 2>/dev/null) || return 1
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+if ! alive; then
+  # --spawn is idempotent and race-safe: it returns at once if a server already accepts, and a second
+  # daemon started in a race finds the first one accepting and exits.
+  "$node" "$pkg/scripts/shared-server.mjs" --socket "$sock" --spawn </dev/null >&2 || exit 1
+fi
+exec "$nc" -U "$sock"

@@ -5,7 +5,8 @@
   "description": "Long-term memory for agentic tasks. It tells you when it doesn't know.",
   "main": "index.js",
   "bin": {
-    "agentic-recall": "index.js"
+    "agentic-recall": "index.js",
+    "agentic-recall-connect": "bin/agentic-recall-connect"
   },
   "mcpName": "io.github.dfrancislyondflabc-tech/agentic-recall",
   "engines": {
@@ -13,6 +14,7 @@
   },
   "files": [
     "index.js",
+    "bin/",
     "lib/",
     "tools/",
     "scripts/",
