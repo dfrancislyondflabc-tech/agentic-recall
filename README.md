@@ -1913,6 +1913,7 @@ Nothing here is a hard limit; they are the numbers, so you can decide.
 | `MEMORY_SHARED_SEARCH_CALL_TIMEOUT_MS` | `600000` — how long a window waits for one forwarded request before it runs the action itself |
 | `MEMORY_INLINE_REINDEX_PRESSURE_YIELD` | on by default (macOS) — while memory pressure is not normal, a search over a stale index is answered at once, stamped stale, and the rebuild continues in the background. `0` makes the search wait for the rebuild again |
 | `MEMORY_INLINE_REINDEX_PRESSURE_POLL_MS` | `2000` — how often memory pressure is checked while an inline rebuild runs |
+| `MEMORY_INDEX_PRESSURE_WAIT_MIN` | `10` — minutes an index build waits for macOS memory pressure to return to normal before it goes on anyway. The wait is spent once per stretch of pressure, not once per pass. `0` never waits |
 | `MEMORY_COMMIT_COMMON_SHARE` | `0.2` — a file changed by more than this share of the 200 commits before a stretch is *common*; a commit match resting only on common files is labelled `touches-common-files`. `off` restores the old labels |
 
 ### Section documents (`MEMORY_SECTION_DOCS`) — on by default

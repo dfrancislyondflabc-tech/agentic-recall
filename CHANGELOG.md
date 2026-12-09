@@ -12,6 +12,14 @@ be checkable.
 
 ## [Unreleased]
 
+### Fixed
+- **An index build finishes on a Mac that stays under memory pressure.** Indexing waits for macOS memory pressure to
+  return to normal, for up to 10 minutes — and that wait restarted on every pass. Measured on a Mac sitting at WARNING
+  (20 GB of swap in use): a first build of 204 files (916 texts) had written no vectors after 3 h 50 min; with the wait
+  skipped the same build took 37 s. The wait is now spent once per stretch of pressure: after it runs out the build goes
+  on, one small pass at a time, and says so; pressure seen back at normal re-arms it.
+  `MEMORY_INDEX_PRESSURE_WAIT_MIN` sets the wait (default `10`); `0` never waits.
+
 ### Documentation
 - **The README now covers what 2.3.0 added but did not document:** the shared search process (*One search process
   for every window*: what runs there, when it exits, the fallback, its files) and its settings (`MEMORY_SHARED_SEARCH`,

@@ -35,6 +35,7 @@ export async function embedMemoryTests({ check, group }) {
   if (!(await E.embeddingsAvailable())) { check('embedding model available for the real checks (skipped: BM25-only install)', true); return; }
 
   // order + identical vectors
+  E._setPressureProbeForTest(async () => 1);                       // these checks are not about waiting: do not wait on the REAL pressure
   const texts = [words(450, 1), 'short one', words(60, 2), 'another short', words(300, 3)];
   const together = await E.embedPassages(texts);
   const single = []; for (const t of texts) single.push((await E.embedPassages([t]))[0]);
@@ -51,6 +52,19 @@ export async function embedMemoryTests({ check, group }) {
   calls = 0; E._setPressureProbeForTest(async () => { calls++; return 4; });
   const t1 = Date.now(); await E.embedQuery('a question'); const qms = Date.now() - t1;
   check('a QUERY never waits on memory pressure (the user is waiting for it)', calls === 0 && qms < 4000, `probe calls ${calls}, ${qms} ms`);
+  // The wait is spent once per stretch of pressure: restarting on every pass, a Mac that stays at WARNING never finished a build.
+  const ms = async (t) => { const t0 = Date.now(); await E.embedPassages([t]); return Date.now() - t0; };
+  const waitWas = process.env.MEMORY_INDEX_PRESSURE_WAIT_MIN;
+  process.env.MEMORY_INDEX_PRESSURE_WAIT_MIN = '0.05';              // 3 s: a pass gives up at its second look
+  let level = 2; E._setPressureProbeForTest(async () => level);
+  const first = await ms('first pass'), later = await ms('second pass') + await ms('third pass');
+  check('pressure that never clears: the first pass waits, the later passes do NOT wait again', first >= 4000 && later < 3000, `first ${first} ms, next two ${later} ms`);
+  level = 1; await ms('normal again'); level = 2; const again = await ms('a new stretch');
+  check('pressure seen normal re-arms the wait', again >= 4000, `${again} ms`);
+  process.env.MEMORY_INDEX_PRESSURE_WAIT_MIN = '0'; E._setPressureProbeForTest(async () => 2);   // a fresh wait, so only the 0 can skip it
+  const off = await ms('never wait');
+  check('MEMORY_INDEX_PRESSURE_WAIT_MIN=0 never waits', off < 3000, `${off} ms`);
+  if (waitWas === undefined) delete process.env.MEMORY_INDEX_PRESSURE_WAIT_MIN; else process.env.MEMORY_INDEX_PRESSURE_WAIT_MIN = waitWas;
   E._setPressureProbeForTest(null);
 
   // real footprint, in a child process (footprint is macOS-only)
@@ -62,7 +76,8 @@ export async function embedMemoryTests({ check, group }) {
       let peak = 0;
       for (let b = 0; b < 15; b++) { await embedPassages(Array.from({ length: 16 }, (_, i) => (i % 4 ? w(20, b * 16 + i) : w(450, b * 16 + i)))); peak = Math.max(peak, fp()); }
       console.log('PEAK ' + peak);`;
-    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: 300000 });
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: 300000,
+      env: { ...process.env, MEMORY_INDEX_PRESSURE_WAIT_MIN: '0' } });   // measures the footprint, not the wait: on a Mac under pressure the wait alone outlasted the timeout
     const peak = Number(((r.stdout || '').match(/PEAK (\d+)/) || [0, -1])[1]);
     check('real model, 240 chunks (a quarter at the 512-token limit, mixed with short ones): process footprint under 1.2 GB', peak > 0 && peak < 1200, `peak ${peak} MB ${(r.stderr || '').slice(-200)}`);
   }
